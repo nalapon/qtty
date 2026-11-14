@@ -14,7 +14,7 @@ native-tls = "0.2.18"
 percent-encoding = "2"
 postgres = "0.19"
 postgres-native-tls = "0.5.3"
-rune = { path = "../rune/crates/rune" }
+rune = { git = "https://github.com/nalapon/rune", rev = "385b51e50c66e375cb84bcb043cf24f37b2a2bfb" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 url = "2.5.8"
@@ -25,10 +25,10 @@ tooling = ["rune/tooling"]
 
 [patch.crates-io]
 # The crates rune patches; an app that builds rune patches them too.
-wgpu-hal = { path = "../rune/vendor/wgpu-hal" }
-winit = { path = "../rune/vendor/winit" }
-parley_engine = { path = "../rune/vendor/parley_engine" }
-accesskit_windows = { path = "../rune/vendor/accesskit_windows" }
+wgpu-hal = { git = "https://github.com/nalapon/rune", rev = "385b51e50c66e375cb84bcb043cf24f37b2a2bfb" }
+winit = { git = "https://github.com/nalapon/rune", rev = "385b51e50c66e375cb84bcb043cf24f37b2a2bfb" }
+parley_engine = { git = "https://github.com/nalapon/rune", rev = "385b51e50c66e375cb84bcb043cf24f37b2a2bfb" }
+accesskit_windows = { git = "https://github.com/nalapon/rune", rev = "385b51e50c66e375cb84bcb043cf24f37b2a2bfb" }
 
 [profile.release]
 lto = "thin"

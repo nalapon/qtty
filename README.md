@@ -32,7 +32,7 @@ In `~/.config/qtty/connections.json`, on Windows `%APPDATA%\qtty\connections.jso
 
 ## Keys
 
-`?` shows them all.
+`?` shows them all. The mouse helps too: a press on a cell or a table goes there, a double press edits the cell, the wheel scrolls, dragging a column header's right edge sets its width (a double press there gives it back), and a press outside a panel closes it.
 
 | | |
 |---|---|
@@ -76,7 +76,7 @@ qtty is a PostgreSQL client driven by Vim-style keys. It browses, searches and e
 | | |
 |---|---|
 | Language | Rust, pinned in `rust-toolchain.toml` (Rune's toolchain) |
-| UI | Rune, from a checkout beside this repo (`../rune`, see Cargo.toml) |
+| UI | Rune, from the fork on GitHub pinned to a commit (`rev` in Cargo.toml) |
 | PostgreSQL driver | `postgres` (sync, on threads of its own); `postgres-native-tls` for TLS |
 | Passwords | `keyring` (macOS Keychain, Windows Credential Manager, Secret Service), then pgpass |
 | Tests | `cargo test`: `tests/db.rs` (integration) and `tests/e2e.rs` (the real app in Rune's headless runtime); `cargo-mutants` for mutation testing |
@@ -94,14 +94,24 @@ Every size in the views is in cells (`ui::theme::M`): one cell of the grid, abou
 
 ### Install
 
-Requirements: Rust (rustup installs the pinned toolchain), a checkout of Rune at `../rune`, and Docker for the dev database and tests. On Linux, `libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config`.
+Requirements: Rust (rustup installs the pinned toolchain) and Docker for the dev database and tests. On Linux, `libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config`.
 
 ```bash
-git clone https://github.com/nalapon/rune ../rune
 scripts/db-up.sh          # PostgreSQL on 127.0.0.1:54329, password "qtty", databases pagila and catalogo
 cargo run --release -- postgres://postgres:qtty@127.0.0.1:54329/pagila
 cargo run --release       # pick a saved connection
 cargo install --path . --root ~/.local   # `qtty` in ~/.local/bin
+```
+
+Cargo fetches Rune at the commit in Cargo.toml. To bump it, push to the fork and change `rev` in all five places (Rune and the four crates it patches). To build against a local checkout at `../rune` while changing Rune, add `.cargo/config.toml` (ignored by git):
+
+```toml
+[patch."https://github.com/nalapon/rune"]
+rune = { path = "../rune/crates/rune" }
+wgpu-hal = { path = "../rune/vendor/wgpu-hal" }
+winit = { path = "../rune/vendor/winit" }
+parley_engine = { path = "../rune/vendor/parley_engine" }
+accesskit_windows = { path = "../rune/vendor/accesskit_windows" }
 ```
 
 `catalogo` is a synthetic database for testing at scale: 1,236 tables, 43,292 columns, tables up to 250 columns wide and three with a million rows.
@@ -136,7 +146,7 @@ src/
   db/               session (two connections on threads), catalog, paged reading, saving, SQL parameters
   domain/           pending changes (ChangeSet)
   state/            workspace state, rows in memory, table finder
-  keys/             rune keys → names; vim.rs: names → state changes + commands
+  keys/             rune keys → names; vim.rs: names and mouse actions → state changes + commands
   ui/               the views: theme (three themes, cell metrics), grid, row sheet, overlays, workspace
 tests/              db.rs (integration), e2e.rs (headless app)
 scripts/            db-up.sh, entitlements.plist (macOS signing)
@@ -160,7 +170,7 @@ docker/initdb/      SQL that seeds pagila and catalogo
 
 ### CI and releases
 
-GitHub Actions, in `.github/workflows/`. Each job checks out Rune beside qtty at `RUNE_REF`.
+GitHub Actions, in `.github/workflows/`. Every job builds with `--locked`: Rune comes from the commit in Cargo.toml and Cargo.lock.
 
 | Workflow | When | What |
 |---|---|---|

@@ -2,8 +2,6 @@
 #   test    integration (tests/db.rs) and end to end (tests/e2e.rs) on Linux, against the
 #           Docker PostgreSQL
 #   build   the executables (build.yml)
-#
-# qtty builds Rune from a checkout beside it (`../rune` in Cargo.toml), pinned by RUNE_REF.
 
 name: ci
 
@@ -16,33 +14,18 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  RUNE_REF: dev
-
 jobs:
   test:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: qtty
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: qtty
-      - uses: actions/checkout@v5
-        with:
-          repository: nalapon/rune
-          ref: ${{ env.RUNE_REF }}
-          path: rune
       - name: Libraries Rune and the keychain link
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: qtty
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - name: PostgreSQL with pagila and catalogo
         run: scripts/db-up.sh
-      - run: cargo test
+      - run: cargo test --locked
 
   build:
     uses: ./.github/workflows/build.yml

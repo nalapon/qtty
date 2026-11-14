@@ -16,9 +16,6 @@ on:
         type: boolean
         default: false
 
-env:
-  RUNE_REF: dev
-
 jobs:
   build:
     strategy:
@@ -38,29 +35,17 @@ jobs:
             artifact: qtty-windows-x64.exe
             targets: window
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: qtty
     env:
       # A step's `if` cannot see secrets; these say whether signing can run.
       MACOS_SIGNING: ${{ inputs.sign && secrets.MACOS_CERTIFICATE != '' }}
       WINDOWS_SIGNING: ${{ inputs.sign && secrets.WINDOWS_CERTIFICATE != '' }}
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: qtty
-      - uses: actions/checkout@v5
-        with:
-          repository: nalapon/rune
-          ref: ${{ env.RUNE_REF }}
-          path: rune
       - name: Libraries Rune and the keychain link (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: qtty
-      - run: cargo build --release
+      - run: cargo build --release --locked
 
       - name: Check the executable runs
         shell: bash
@@ -114,5 +99,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: qtty/dist/${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
           if-no-files-found: error
