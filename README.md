@@ -1,6 +1,12 @@
 # qtty
 
-qtty is a TUI PostgreSQL client.
+qtty is a PostgreSQL client driven by Vim keys. The same interface runs in three places:
+
+- in a terminal that speaks the Kitty graphics protocol (Kitty, Ghostty), drawn in pixels;
+- in any other terminal (Terminal.app, tmux, SSH, Linux consoles), on its character grid;
+- in a native window: `qtty --window`, or when started outside a terminal. On Windows it always opens a window.
+
+`--cells` uses the character grid even where Kitty graphics work. `:theme grafito|tinta|papel` picks one of the three themes and remembers it.
 
 ## Why build this?
 
@@ -36,8 +42,8 @@ In `~/.config/qtty/connections.json`, on Windows `%APPDATA%\qtty\connections.jso
 | `␣ e` | hide or show the table list |
 | `gt gT` | next or previous table |
 | `␣ ␣` | find a table by name |
-| `K` | row sheet: `j k` attributes, `h l` rows, `esc` closes |
-| `y` | copy the cell (`pbcopy` on macOS, `clip.exe` on Windows) |
+| `K` | row sheet (a modal with the whole row and its relations): `j k` attributes, `h l` rows, `esc` closes |
+| `y` | copy the cell (to the system clipboard; in a terminal also through OSC 52, so it works over SSH) |
 | `/text`, `n N` | search every column (on the server; case-sensitive only if you type capitals) |
 | `:where <SQL condition>` | filter; bare `:where` removes it |
 | `:sort <column> [desc]` | sort; bare `:sort` goes back to key order |
@@ -54,108 +60,96 @@ In `~/.config/qtty/connections.json`, on Windows `%APPDATA%\qtty\connections.jso
 | `:w` | review the changes and the SQL; `⏎` saves everything in one transaction |
 | `:e!` | discard all changes |
 | `:unlock` | edit on a prod connection |
-| `:q`, `:q!` | quit (`:q` refuses with unsaved changes) |
-| `^c` | quit (see below) |
+| `:theme <name>` | `grafito`, `tinta` or `papel` |
+| `:q`, `:q!`, `^c` | quit (`:q` and `^c` refuse with unsaved changes; `^\` in a terminal always quits) |
 
 While editing, PostgreSQL checks each value when you leave the cell and marks it red if it doesn't fit the type; `:w` won't save until it's fixed. On save, each UPDATE and DELETE checks the row is still as it was read. If someone changed it, nothing is saved: the row reloads with its current values, your changes stay on top marked in amber, and the next `:w` saves them over that.
 
 Tables without a primary key (or a unique NOT NULL key), views and foreign tables are read-only: without a key the row can't be found again.
 
-`^c`: with OpenTUI, if there are unsaved changes it doesn't quit and says so. With GPUIX in the terminal it always quits and pending changes are lost: GPUIX closes the app on `^c` before the app sees the key.
-
 ## For agents
 
-qtty is a PostgreSQL client that runs entirely in the terminal, driven by Vim-style keys. It browses, searches and edits tables, and saves pending changes in one transaction after a review screen.
+qtty is a PostgreSQL client driven by Vim-style keys. It browses, searches and edits tables, and saves pending changes in one transaction after a review panel. It is written in Rust on [Rune](https://github.com/nalapon/rune) (a fork of anomalyco/rune), which draws one view tree in a window, through the Kitty graphics protocol, or on a terminal's character grid.
 
 ### Stack
 
 | | |
 |---|---|
-| Runtime, package manager, bundler | Bun, pinned in `.bun-version` (1.4.2) |
-| Language | TypeScript 7 (`tsc --noEmit`), ESM |
-| Effects, services, config, schemas | `effect` 4.0.6 |
-| PostgreSQL driver | `@effect/sql-pg` 4.0.6 (pure TypeScript protocol; interrupting a fiber cancels the query on the server) |
-| UI state | `@effect/atom-react` atoms, React 19 |
-| Renderer: GPUIX | `@gpuix/react` + `@gpuix/native` 0.11.0: GPU-drawn UI sent to the terminal through the Kitty graphics protocol |
-| Renderer: OpenTUI | `@opentui/core` + `@opentui/react` 0.7.0: text cells, works in any terminal |
-| Tests | `bun test` (integration and e2e), Stryker for mutation testing |
-| Dev database | PostgreSQL 18 in Docker (`scripts/db-up.ts`; no Compose required) |
+| Language | Rust, pinned in `rust-toolchain.toml` (Rune's toolchain) |
+| UI | Rune, from a checkout beside this repo (`../rune`, see Cargo.toml) |
+| PostgreSQL driver | `postgres` (sync, on threads of its own); `postgres-native-tls` for TLS |
+| Passwords | `keyring` (macOS Keychain, Windows Credential Manager, Secret Service), then pgpass |
+| Tests | `cargo test`: `tests/db.rs` (integration) and `tests/e2e.rs` (the real app in Rune's headless runtime); `cargo-mutants` for mutation testing |
+| Dev database | PostgreSQL 18 in Docker (`scripts/db-up.sh`; no Compose required) |
 
-Dependency versions are exact on purpose; don't widen them.
+### Where it draws
 
-Both renderers share everything except drawing. `src/main.ts` picks one:
+`src/main.rs` picks:
 
-- GPUIX on macOS when `TERM_PROGRAM=ghostty` or `TERM=xterm-kitty`, outside tmux.
-- OpenTUI everywhere else (Terminal.app, tmux, Windows Terminal, Linux).
-- `--renderer gpuix|opentui` forces one; `--window` opens GPUIX in a native window (used by the GPUIX e2e test).
+- In a terminal (stdin and stdout are TTYs, on Unix): Rune's `--term`, which asks the terminal for Kitty graphics and draws pixels there, or else its character grid.
+- `--cells`: the character grid. `--window`, Windows, or no terminal: a native window.
+- Rune's own flags pass through: `--snap out.png`, `--tree`, `--script`, `--term [zlib|base64|shm|cells]`, `--term-stats`.
+
+Every size in the views is in cells (`ui::theme::M`): one cell of the grid, about 8×22 points in pixels. What a character grid can't draw (shadows, radius, hairlines) only exists in pixels, so the three look alike.
 
 ### Install
 
-Requirements: Bun at the version in `.bun-version`, and Docker for the dev database and tests.
+Requirements: Rust (rustup installs the pinned toolchain), a checkout of Rune at `../rune`, and Docker for the dev database and tests. On Linux, `libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config`.
 
 ```bash
-bun install
-bun run db:up            # PostgreSQL on 127.0.0.1:54329, password "qtty", databases pagila and catalogo
-bun run start postgres://postgres:qtty@127.0.0.1:54329/pagila
-bun run start            # pick a saved connection
+git clone https://github.com/nalapon/rune ../rune
+scripts/db-up.sh          # PostgreSQL on 127.0.0.1:54329, password "qtty", databases pagila and catalogo
+cargo run --release -- postgres://postgres:qtty@127.0.0.1:54329/pagila
+cargo run --release       # pick a saved connection
+cargo install --path . --root ~/.local   # `qtty` in ~/.local/bin
 ```
 
 `catalogo` is a synthetic database for testing at scale: 1,236 tables, 43,292 columns, tables up to 250 columns wide and three with a million rows.
-
-To use qtty as a terminal command on the current machine:
-
-```bash
-bun run install:local    # builds, then installs: qtty, qtty <profile>, qtty postgres://…
-```
-
-- macOS and Linux: copies the binary to `~/.local/bin/qtty`. If that folder is not on `PATH`, it prints the line to add to the shell profile.
-- Windows: copies it to `%LOCALAPPDATA%\Programs\qtty\qtty.exe` and adds that folder to the user's `PATH`. A new terminal is needed afterwards.
-- Running it again installs the current build. To uninstall, delete the file.
 
 ### Commands
 
 | Command | What it does |
 |---|---|
-| `bun run start [target]` | run from source |
-| `bun run window` | run GPUIX in a native window |
-| `bun run typecheck` | `tsc --noEmit` |
-| `bun test test/db.test.ts` | integration: catalog, paging, filter, sort, search, save, conflicts, read-only, cancellation |
-| `bun test test/e2e.test.ts` | the real app: GPUIX through its automation, OpenTUI in its test renderer |
-| `bun run test:mutation` | Stryker over row reading, the catalog and saving |
-| `bun run build` | `dist/qtty` on macOS (both renderers, ~98 MB) or `dist/qtty.exe` on Windows (OpenTUI only) |
-| `bun run build:windows` | cross-compile `dist/qtty.exe` for Windows x64 from macOS |
-| `bun run install:local` | build and install as a terminal command |
-| `bun run db:up` / `db:down` | start or stop the dev database |
+| `cargo run --release -- [target] [--window\|--cells]` | run from source |
+| `cargo test --test db` | integration: catalog, paging, filter, sort, search, save, conflicts, read-only, cancellation |
+| `cargo test --test e2e` | the real app, headless: browse, follow keys, edit, save, quit |
+| `cargo clippy --all-targets -- -D warnings` | lints, as CI runs them |
+| `cargo mutants --file src/db/rows.rs --file src/db/catalog.rs --file src/db/edits.rs -- --test db` | mutation testing of reading and saving |
+| `cargo build --release --features tooling` | a release build that takes Rune's headless flags (`--snap`, `--tree`, `--script`) |
+| `scripts/db-up.sh` / `docker stop qtty-postgres-1` | start or stop the dev database |
 
-Tests need `bun run db:up`. The binaries bundle Bun, so running them doesn't need Bun installed. `qtty --version` prints the version and the renderers the build loads, e.g. `qtty 0.1.0 (gpuix, opentui)`. `src/bin.ts` embeds GPUIX's native addon, because `bun build --compile` doesn't pick it up from npm. `build:windows` first installs OpenTUI's Windows library, an optional dependency Bun only installs on Windows.
-
-`db:up` creates or starts the `qtty-postgres-1` container and waits until PostgreSQL is ready. Data stays in the `qtty_pgdata` Docker volume. `db:down` stops the container and keeps its data. Local Compose files are ignored and are not required by the project or CI.
+Tests need `scripts/db-up.sh`. `qtty --version` prints the version and where the build can draw, e.g. `qtty 0.2.0 (window, kitty, cells)`.
 
 ### Testing without touching the user's setup
 
 - Only connect to the Docker database. Never to real databases.
-- Point config and passwords at temporary files: `QTTY_CONFIG_DIR=/tmp/… PGPASSFILE=/tmp/…`. Don't write to the user's keychain or `~/.config/qtty`.
-- Don't commit `dist/` or any binary.
+- Point config and passwords at temporary places: `QTTY_CONFIG_DIR=/tmp/… PGPASSFILE=/tmp/…`. Don't write to the user's keychain or `~/.config/qtty`.
+- Don't commit `target/` or any binary.
 
 ### Layout
 
 ```
 src/
-  main.ts           arguments, renderer choice, startup
-  bin.ts            entry point of the macOS binary (compiled by scripts/build.ts)
-  App.ts            screens, connection and commands (one atom holds the state)
-  config/           profiles (connections.json, postgres:// URLs), keychain and pgpass
-  db/               session, catalog, paged reading (keyset, filter, sort, search) and saving
+  main.rs           arguments, where to draw, startup
+  app.rs            screens, connecting, running commands; answers from other threads arrive through the Inbox
+  config/           profiles (connections.json, postgres:// URLs), keychain and pgpass, settings.json
+  db/               session (two connections on threads), catalog, paged reading, saving, SQL parameters
   domain/           pending changes (ChangeSet)
   state/            workspace state, rows in memory, table finder
-  keys/vim.ts       keys → new state + commands (pure)
-  ui/present.ts     everything that isn't drawing: colours, labels, hints, help, review
-  ui/gpuix/         React views for GPUIX (pixels)
-  ui/opentui/       React views for OpenTUI (text cells)
-scripts/            build, install and dev-database scripts
-test/               db.test.ts (integration), e2e.test.ts (both renderers)
+  keys/             rune keys → names; vim.rs: names → state changes + commands
+  ui/               the views: theme (three themes, cell metrics), grid, row sheet, overlays, workspace
+tests/              db.rs (integration), e2e.rs (headless app)
+scripts/            db-up.sh, entitlements.plist (macOS signing)
 docker/initdb/      SQL that seeds pagila and catalogo
 ```
+
+### Performance
+
+- Pages are read by key (keyset), 200 rows at a time, at most 2,000 rows in memory; reads go out in one round trip (`query_typed`, no separate prepare).
+- A newer read cancels the running one on the server; reads queued behind it are skipped.
+- The catalog's three queries run on both connections at once.
+- The grid builds only the rows and columns on screen, and each row is memoised on what it shows: moving the cursor rebuilds two rows.
+- An idle app draws nothing; in a terminal only the changed rectangles (Kitty) or cells (grid) are sent.
 
 ### Safety model
 
@@ -166,16 +160,16 @@ docker/initdb/      SQL that seeds pagila and catalogo
 
 ### CI and releases
 
-GitHub Actions, in `.github/workflows/`:
+GitHub Actions, in `.github/workflows/`. Each job checks out Rune beside qtty at `RUNE_REF`.
 
 | Workflow | When | What |
 |---|---|---|
-| `ci` | push to `main`, pull requests | types, integration and OpenTUI e2e on Linux against Docker PostgreSQL; GPUIX e2e on macOS (allowed to fail: runners have no real GPU); builds and checks both binaries |
-| `release` | push of a `v*` tag | builds the binaries (signed if secrets exist) and publishes a GitHub Release with `qtty-macos-arm64` and `qtty-windows-x64.exe` |
-| `mutation` | Mondays and on demand | Stryker; the HTML report is an artifact |
-| `build` | called by `ci` and `release` | builds on macOS and Windows and checks `--version` |
+| `ci` | push to `main`, pull requests | clippy, integration and e2e on Linux against Docker PostgreSQL; builds the executables |
+| `release` | push of a `v*` tag | builds the executables (signed if secrets exist) and publishes a GitHub Release with `qtty-macos-arm64`, `qtty-linux-x64` and `qtty-windows-x64.exe` |
+| `mutation` | Mondays and on demand | cargo-mutants; the report is an artifact |
+| `build` | called by `ci` and `release` | builds on macOS, Linux and Windows and checks `--version` |
 
-To release: bump `version` in `package.json`, commit, then `git tag v0.2.0 && git push --tags`. The tag must match `package.json`.
+To release: bump `version` in `Cargo.toml`, commit, then `git tag v0.2.0 && git push --tags`. The tag must match `Cargo.toml`.
 
 Signing turns on only when these repository secrets exist:
 

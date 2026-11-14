@@ -1,0 +1,155 @@
+//! The data grid. Only the visible rows and columns are built (plus one clipped column so it
+//! reaches the right edge); column 0 stays pinned. New rows sit pinned under the header; pending
+//! changes show over the values read, with a mark in the gutter: `+` new, `~` changed, `-` to
+//! delete, `!` refused or invalid.
+//!
+//! Each row is memoised on what it shows, so moving the cursor rebuilds two rows and scrolling
+//! builds only the rows that come into view.
+
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use rune::{Align, Color, El, col, el, memo, row, text};
+
+use super::layout::{GUTTER, column_widths};
+use super::present::{display, short_type, value_color};
+use super::theme::{M, Style, Theme, mono, ui};
+use crate::db::catalog::{Catalog, Table, ValueKind};
+use crate::domain::change_set::{self, Pending, RowChange};
+use crate::state::workspace::{Mode, Viewport, Workspace};
+
+pub fn view(t: &Theme, m: M, style: Style, catalog: &Catalog, ws: &Workspace, vp: &Viewport) -> El {
+    let frame = col().key("grid").grow(1.0).min_w(0.0).h_full().fill(t.bg).clip_rounded(0.0);
+    let Some(table) = ws.table(catalog) else { return frame };
+    let widths = column_widths(table);
+    let left = ws.left.max(1);
+    let count = (vp.cols_from(left) + 1).min(table.columns.len().saturating_sub(left));
+    let mut visible: Vec<usize> = Vec::with_capacity(count + 1);
+    if !table.columns.is_empty() {
+        visible.push(0);
+        visible.extend(left..left + count);
+    }
+    let selection = match ws.mode {
+        Mode::Visual { anchor } => Some((anchor.min(ws.row), anchor.max(ws.row))),
+        _ => None,
+    };
+    let selected = |r: isize| selection.is_some_and(|(a, b)| r >= a && r <= b);
+    let fresh = ws.new_rows();
+    let pinned = fresh.len() as isize;
+    let rows = ws.buffer.rows.iter().enumerate().skip(ws.top).take(vp.rows);
+    let ctx = RowCtx { t, m, style, table, widths: &widths, visible: &visible };
+
+    frame
+        .child(head(t, m, catalog, table, &widths, &visible, ws.col))
+        .child(el().w_full().h(m.hair).fill(t.line))
+        .children(fresh.iter().enumerate().map(|(i, (id, pending))| {
+            let r = i as isize - pinned;
+            let cursor = (r == ws.row).then_some(ws.col);
+            grid_row(&ctx, &format!("n{id}"), None, Some(pending), cursor, selected(r))
+        }))
+        .children(rows.map(|(i, read)| {
+            let r = i as isize;
+            let pending = if ws.changes.is_empty() { None } else { ws.changes.get(&change_set::row_id(table, read)) };
+            let cursor = (r == ws.row).then_some(ws.col);
+            grid_row(&ctx, &format!("r{i}"), Some(read), pending, cursor, selected(r))
+        }))
+        .children(ws.buffer.rows.is_empty().then(|| placeholder(t, m, ws)))
+}
+
+fn head(t: &Theme, m: M, catalog: &Catalog, table: &Table, widths: &[f32], visible: &[usize], current: usize) -> El {
+    row().w_full().h(m.rows(2.0)).fill(t.panel)
+        .child(el().w(m.cols(GUTTER)))
+        .children(visible.iter().map(|&ci| {
+            let column = &table.columns[ci];
+            let active = ci == current;
+            let key = table.key.contains(&ci);
+            let below = match &column.references {
+                Some((target, _)) => format!("→ {}", catalog.table(*target).map_or("?", |t| t.name.as_str())),
+                None => short_type(&column.ty),
+            };
+            col().w(m.cols(widths[ci])).h_full().px(m.cols(1.0)).justify_center()
+                .fill(if active { t.cursor_row } else { Color::TRANSPARENT })
+                .child(row().gap(m.cols(1.0)).min_w(0.0)
+                    .child(text(&column.name).font(ui(t, 12.0, if active { 700.0 } else { 600.0 })).color(if active { t.accent } else { t.text }).min_w(0.0).truncate())
+                    .children(key.then(|| text("⚷").font(mono(11.0, 700.0)).color(t.warn)))
+                    .children(column.references.is_some().then(|| text("↗").font(mono(11.0, 700.0)).color(t.fk))))
+                .child(text(format!("{below}{}", if column.nullable { "" } else { " !" })).font(mono(10.5, 400.0)).color(if column.references.is_some() { t.fk } else { t.faint }).truncate())
+        }))
+}
+
+struct RowCtx<'a> {
+    t: &'a Theme,
+    m: M,
+    style: Style,
+    table: &'a Table,
+    widths: &'a [f32],
+    visible: &'a [usize],
+}
+
+/// The gutter mark and its colour for a row with a pending change.
+fn mark(t: &Theme, pending: Option<&Pending>) -> (&'static str, Color) {
+    let Some(p) = pending else { return (" ", t.faint) };
+    if p.refused.is_some() || !p.invalid.is_empty() || p.conflict {
+        return ("!", t.danger);
+    }
+    match p.change {
+        RowChange::Insert { .. } => ("+", t.add),
+        RowChange::Delete { .. } => ("-", t.danger),
+        RowChange::Update { .. } => ("~", t.warn),
+    }
+}
+
+/// One row: what was read (`read`, None for a new row) with the pending change over it.
+fn grid_row(ctx: &RowCtx, id: &str, read: Option<&crate::db::rows::Row>, pending: Option<&Pending>, cursor: Option<usize>, selected: bool) -> El {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    read.map(|r| Arc::as_ptr(r) as usize).hash(&mut h);
+    pending.map(|p| format!("{p:?}")).hash(&mut h);
+    (cursor, selected, ctx.visible, ctx.style as u8, ctx.m.cw.to_bits(), ctx.table.oid).hash(&mut h);
+    memo(id, h.finish(), || {
+        let RowCtx { t, m, table, widths, visible, .. } = *ctx;
+        let (g, gc) = mark(t, pending);
+        let deleted = pending.is_some_and(|p| p.change.is_delete());
+        let bg = if selected { t.selection } else if pending.is_some_and(|p| p.conflict) { t.warn_soft } else if cursor.is_some() { t.cursor_row } else { Color::TRANSPARENT };
+        row().w_full().h(m.rows(1.0)).center_y().fill(bg)
+            .child(text(g).font(mono(12.5, 800.0)).color(gc).w(m.cols(GUTTER)).align(Align::Center))
+            .children(visible.iter().map(|&ci| {
+                let changed = pending.and_then(|p| p.change.cell(ci));
+                // The outer None is a new row's DEFAULT.
+                let value: Option<Option<&str>> = match (changed, read) {
+                    (Some(v), _) => Some(v),
+                    (None, Some(r)) => Some(r.cells.get(ci).and_then(|v| v.as_deref())),
+                    (None, None) => None,
+                };
+                let on = cursor == Some(ci);
+                let invalid = pending.is_some_and(|p| p.invalid.contains_key(&ci));
+                let color = if on { t.on_accent }
+                    else if invalid { t.danger }
+                    else if deleted || value.is_none() { t.faint }
+                    else if changed.is_some() { t.warn }
+                    else { value_color(t, table, ci, value.flatten()) };
+                let numeric = table.columns[ci].kind == ValueKind::Number && matches!(value, Some(Some(_)));
+                let cell_bg = if on { if invalid { t.danger } else { t.accent } } else if invalid { t.danger.alpha(0.14) } else if changed.is_some() { t.warn_soft } else { Color::TRANSPARENT };
+                let shown = display(value);
+                let len = shown.len();
+                let mut label = text(shown).font(mono(12.5, if on { 650.0 } else { 400.0 })).color(color).min_w(0.0).truncate();
+                if deleted {
+                    label = label.strike(0, len, None);
+                }
+                if numeric {
+                    label = label.w_full().align(Align::End);
+                }
+                row().w(m.cols(widths[ci])).h(m.rows(1.0)).px(m.cols(1.0)).center_y().fill(cell_bg).radius(m.pick(3.0, 0.0)).child(label)
+            }))
+    })
+}
+
+fn placeholder(t: &Theme, m: M, ws: &Workspace) -> El {
+    let b = &ws.buffer;
+    let (message, color) = match (&b.error, &b.pending) {
+        (Some(e), _) => (e.clone(), t.danger),
+        (None, Some(_)) => ("Cargando…".to_owned(), t.faint),
+        (None, None) if b.at_end => ("La tabla está vacía".to_owned(), t.faint),
+        _ => (String::new(), t.faint),
+    };
+    row().w_full().px(m.cols(2.0)).pt(m.rows(m.pick(0.5, 1.0))).child(text(message).font(ui(t, 13.0, 400.0)).color(color).w_full().wrap())
+}

@@ -1,5 +1,5 @@
-# Mutation testing (Stryker) of reading, the catalog and saving: every Monday and on demand.
-# The HTML report is kept as an artifact.
+# Mutation testing (cargo-mutants) of reading, the catalog and saving, against the Docker
+# PostgreSQL: every Monday and on demand. The report is kept as an artifact.
 
 name: mutation
 
@@ -8,19 +8,33 @@ on:
     - cron: "0 5 * * 1"
   workflow_dispatch:
 
+env:
+  RUNE_REF: dev
+
 jobs:
-  stryker:
+  mutants:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: qtty
     steps:
       - uses: actions/checkout@v5
-      - uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: .bun-version
-      - run: bun install --frozen-lockfile
-      - run: bun run db:up
-      - run: bunx stryker run --reporters clear-text,html
+          path: qtty
+      - uses: actions/checkout@v5
+        with:
+          repository: nalapon/rune
+          ref: ${{ env.RUNE_REF }}
+          path: rune
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libdbus-1-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: qtty
+      - run: scripts/db-up.sh
+      - run: cargo install cargo-mutants --locked
+      - run: cargo mutants --test-tool cargo --file src/db/rows.rs --file src/db/catalog.rs --file src/db/edits.rs -- --test db
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mutation-report
-          path: reports/mutation/
+          name: mutants
+          path: qtty/mutants.out/

@@ -1,10 +1,7 @@
-node_modules/
+/target/
 # Local Compose files are not published.
 *compose*.yml
 *compose*.yaml
-# Downloaded by `bun run db:up`
+# Downloaded by scripts/db-up.sh
 docker/initdb/1*-pagila-*.sql
-.stryker-tmp/
-reports/
-dist/
-.*.bun-build
+/mutants.out*/

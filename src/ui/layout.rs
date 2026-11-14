@@ -1,0 +1,54 @@
+//! The grid's measures, in cells: column widths, the header and gutter, and how many rows and
+//! columns fit. The views draw with them and the keys get the same numbers (`viewport`).
+
+use super::theme::M;
+use crate::db::catalog::{Column, Table, ValueKind};
+use crate::state::workspace::Viewport;
+
+/// The table list's width, in cells.
+pub const SIDEBAR: f32 = 28.0;
+/// The change mark left of each row: `+ ~ - !`.
+pub const GUTTER: f32 = 2.0;
+/// Column name, then its short type.
+pub const HEAD_ROWS: f32 = 2.0;
+
+fn column_width(column: &Column) -> f32 {
+    let mut width: f32 = match column.kind {
+        ValueKind::Number => 12.0,
+        ValueKind::Bool => 8.0,
+        ValueKind::Time => 26.0,
+        ValueKind::Json => 32.0,
+        ValueKind::Uuid => 38.0,
+        ValueKind::Text => 24.0,
+        ValueKind::Other => 18.0,
+    };
+    // Room for the whole value PostgreSQL prints: `2024-09-30 17:32:40.627633+00`.
+    if column.ty.starts_with("timestamp") {
+        width = 31.0;
+    } else if column.ty == "date" {
+        width = 12.0;
+    } else if column.ty.starts_with("time") {
+        width = 17.0;
+    }
+    let sized = column.ty.strip_prefix("character varying(").or_else(|| column.ty.strip_prefix("character("));
+    if let Some(n) = sized.and_then(|s| s.trim_end_matches(')').parse::<f32>().ok()) {
+        width = (n + 3.0).clamp(7.0, 32.0);
+    }
+    // Room for the header: the name, its key or FK mark and padding.
+    let header = column.name.chars().count() as f32 + 5.0;
+    width.max(header).min(40.0)
+}
+
+/// Every column's width, in cells.
+pub fn column_widths(table: &Table) -> Vec<f32> {
+    table.columns.iter().map(column_width).collect()
+}
+
+/// How much of the grid fits in `size` (points): `pinned` new rows take its height.
+pub fn viewport(table: Option<&Table>, size: [f32; 2], pinned: usize, m: M) -> Viewport {
+    let widths = table.map(column_widths).unwrap_or_default();
+    let body = size[1] - m.rows(HEAD_ROWS) - m.hair;
+    let rows = ((body / m.rh).floor() as isize - pinned as isize).max(1) as usize;
+    let avail = size[0] / m.cw - GUTTER - widths.first().copied().unwrap_or(0.0);
+    Viewport { rows, avail, widths }
+}
