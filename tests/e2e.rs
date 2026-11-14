@@ -9,7 +9,7 @@ use qtty::app::{self, App, Start};
 use qtty::config::profiles::from_url;
 use qtty::db::rows::ident;
 use qtty::db::session::config;
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime, WheelEvent};
 
 fn server() -> String {
     std::env::var("QTTY_TEST_URL").unwrap_or_else(|_| "postgres://postgres:qtty@127.0.0.1:54329".into())
@@ -103,6 +103,37 @@ impl Screen {
         self.sees("fila 1 ");
     }
 
+    /// A press on the centre of the element showing `text`, or at a point.
+    fn click(&mut self, text: &str) {
+        let [x, y, w, h] = self.rect(text);
+        self.click_at(x + w / 2.0, y + h / 2.0);
+    }
+
+    /// Two presses on the same point.
+    fn double_click(&mut self, text: &str) {
+        let [x, y, w, h] = self.rect(text);
+        self.click_at(x + w / 2.0, y + h / 2.0);
+        self.click_at(x + w / 2.0, y + h / 2.0);
+    }
+
+    fn rect(&self, text: &str) -> [f32; 4] {
+        self.rt.elements().into_iter().filter(|e| !e.exiting).find(|e| e.text.as_deref() == Some(text)).unwrap_or_else(|| panic!("nothing shows «{text}»")).rect
+    }
+
+    fn click_at(&mut self, x: f32, y: f32) {
+        self.rt.pointer_down(x, y);
+        self.rt.pointer_up(x, y);
+        self.rt.frame(1.0 / 60.0);
+    }
+
+    /// Wheel notches over the grid, down when positive, as a mouse sends them (22 points each).
+    fn wheel(&mut self, notches: i32) {
+        for _ in 0..notches.abs() {
+            self.rt.wheel_event(WheelEvent::new(0.0, -22.0 * notches.signum() as f32).at(720.0, 450.0));
+            self.rt.frame(1.0 / 60.0);
+        }
+    }
+
     fn command(&mut self, text: &str) {
         self.keys(&[":"]);
         self.sees("COMANDO");
@@ -134,12 +165,23 @@ fn browses_follows_keys_edits_and_saves_against_pagila() {
     let mut s = Screen::open(&format!("{}/pagila", server()));
     s.sees("PENELOPE");
 
+    // The mouse helps: a press on a table in the list opens it.
+    s.click("address");
+    s.sees("public.address");
+    s.click("actor");
+    s.sees("PENELOPE");
+
     // Tab to the data; G reads the end of the table; K opens the row sheet, esc closes it.
     s.keys(&["tab", "G"]);
     s.sees("última fila");
     s.keys(&["K"]);
     s.sees("CLAVE");
     s.keys(&["esc"]);
+    s.lacks("CLAVE");
+    // A press outside the sheet closes it too.
+    s.keys(&["K"]);
+    s.sees("CLAVE");
+    s.click_at(4.0, 450.0);
     s.lacks("CLAVE");
 
     // ␣ e hides the table list; Tab brings it back.
@@ -151,6 +193,11 @@ fn browses_follows_keys_edits_and_saves_against_pagila() {
 
     // ␣␣ opens a table by name; gd follows a foreign key and ^o comes back.
     s.open_table("rental");
+    // The wheel scrolls and the cursor goes along: five notches of a row each.
+    s.wheel(5);
+    s.sees("fila 6 ");
+    s.wheel(-5);
+    s.sees("fila 1 ");
     s.keys(&["l", "l", "l", "g", "d"]);
     s.sees("CHARLOTTE");
     s.ctrl("o");
@@ -162,6 +209,12 @@ fn browses_follows_keys_edits_and_saves_against_pagila() {
 
     // Edit a cell, add a row, delete another, then save them from the review.
     s.open_table(&table);
+    // A double press on a cell edits it; esc leaves it as it was.
+    s.double_click("fila 2");
+    s.sees("EDITAR");
+    s.keys(&["esc"]);
+    s.lacks("EDITAR");
+    s.keys(&["g", "g", "0"]);
     s.keys(&["l", "c"]);
     s.sees("EDITAR");
     s.type_text("editada");

@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rune::{TextEdit, Tx, Waker};
+use rune::{TextEdit, Tx, Waker, WheelEvent};
 
 use crate::config::{Env, Profile, Secret, Target, credentials, profiles, settings};
 use crate::db::edits::{self, SaveError};
@@ -14,7 +14,9 @@ use crate::db::rows::{self, PAGE_SIZE};
 use crate::db::session::{ConnectError, FailReason, Session};
 use crate::db::sql::describe;
 use crate::domain::change_set::RowChange;
-use crate::keys::{self, vim};
+use crate::db::catalog::Oid;
+use crate::keys::vim::{self, Pointer};
+use crate::keys;
 use crate::state::workspace::{Command, Mode, Workspace};
 use crate::ui::layout;
 use crate::ui::theme::{M, Style};
@@ -75,6 +77,8 @@ pub struct App {
     pub field: TextEdit,
     /// The grid's size in points, as last laid out: the keys need to know what fits.
     pub grid: Cell<[f32; 2]>,
+    /// Wheel travel not yet a whole row or column.
+    wheel: [f32; 2],
     pub inbox: Inbox,
     pub profiles_file: PathBuf,
     /// Numbers connection attempts and sessions.
@@ -90,6 +94,7 @@ impl App {
             screen: Screen::Connections { profiles: Vec::new(), selected: 0, error: None },
             field: TextEdit::new(""),
             grid: Cell::new([0.0, 0.0]),
+            wheel: [0.0; 2],
             inbox: Inbox::default(),
             profiles_file: profiles::file(),
             attempt: 0,
@@ -208,21 +213,99 @@ impl App {
     }
 
     fn workspace_key(&mut self, key: &str, tx: &mut Tx) {
+        let size = self.grid.get();
         let Screen::Workspace(open) = &mut self.screen else { return };
-        let viewport = {
-            let table = open.ws.table(&open.session.catalog);
-            layout::viewport(table, self.grid.get(), open.ws.new_rows().len(), M::now())
-        };
-        let ctx = vim::Context { catalog: &open.session.catalog, viewport, database: &open.session.target.profile.database };
-        vim::typed(&mut open.ws, &self.field.text);
-        let before = open.ws.mode.clone();
-        let commands = if key == "escape" && matches!(open.ws.mode, Mode::Edit(_)) {
-            vim::escape_edit(&ctx, &mut open.ws, &self.field.text)
+        let (ctx, ws) = context(open, size);
+        vim::typed(ws, &self.field.text);
+        let before = ws.mode.clone();
+        let commands = if key == "escape" && matches!(ws.mode, Mode::Edit(_)) {
+            vim::escape_edit(&ctx, ws, &self.field.text)
         } else {
-            vim::reduce(&ctx, &mut open.ws, key)
+            vim::reduce(&ctx, ws, key)
         };
         self.after_step(&before);
         self.run(commands, tx);
+    }
+
+    // ── Mouse ──────────────────────────────────────────────────────────────
+
+    /// A press, a double press or the wheel on the workspace (`vim::pointer`). A press while a
+    /// cell is being edited leaves the cell first, as esc does.
+    pub fn pointer(&mut self, p: Pointer, tx: &mut Tx) {
+        let size = self.grid.get();
+        let Screen::Workspace(open) = &mut self.screen else { return };
+        let (ctx, ws) = context(open, size);
+        let mut commands = Vec::new();
+        if matches!(ws.mode, Mode::Edit(_)) && matches!(p, Pointer::Cell { .. } | Pointer::Table(_)) {
+            commands = vim::escape_edit(&ctx, ws, &self.field.text);
+        }
+        let before = ws.mode.clone();
+        commands.extend(vim::pointer(&ctx, ws, p));
+        let picked = matches!(p, Pointer::Pick(_)) && matches!(ws.mode, Mode::Finder { .. });
+        self.after_step(&before);
+        self.run(commands, tx);
+        if picked {
+            self.submit(tx);
+        }
+    }
+
+    /// The wheel: whole rows and columns, the rest kept for the next turn (a trackpad sends
+    /// fractions). On a character grid each notch is three rows. True when it took it.
+    pub fn wheel(&mut self, e: WheelEvent, tx: &mut Tx) -> bool {
+        let (rows, cols) = if rune::cells_mode() {
+            (-3 * e.dy.signum() as isize, -3 * e.dx.signum() as isize)
+        } else {
+            let m = M::now();
+            self.wheel[0] -= e.dy / m.rh;
+            self.wheel[1] -= e.dx / m.cols(4.0);
+            let whole = self.wheel.map(f32::trunc);
+            self.wheel = [self.wheel[0] - whole[0], self.wheel[1] - whole[1]];
+            (whole[0] as isize, whole[1] as isize)
+        };
+        match &mut self.screen {
+            Screen::Connections { profiles, selected, .. } if rows != 0 => {
+                *selected = selected.saturating_add_signed(rows).min(profiles.len().saturating_sub(1));
+            }
+            Screen::Workspace(_) if rows != 0 || cols != 0 => self.pointer(Pointer::Scroll { rows, cols }, tx),
+            _ => {}
+        }
+        true
+    }
+
+    /// A press on a saved connection selects it; a double press connects.
+    pub fn pick_connection(&mut self, i: usize, connect: bool) {
+        let Screen::Connections { profiles, selected, .. } = &mut self.screen else { return };
+        *selected = i;
+        if let Some(profile) = profiles.get(i).filter(|_| connect).cloned() {
+            self.connect(Target::saved(profile), None);
+        }
+    }
+
+    /// A drag on a column's right edge: `start` is its width when the drag began, in cells; a
+    /// cancelled drag puts it back. `None` goes back to the width from its type.
+    pub fn resize(&mut self, table: Oid, col: usize, width: Option<f32>) {
+        let size = self.grid.get();
+        let Screen::Workspace(open) = &mut self.screen else { return };
+        match width {
+            Some(w) => open.ws.widths.insert((table, col), w.round().clamp(4.0, 120.0)),
+            None => open.ws.widths.remove(&(table, col)),
+        };
+        let vp = layout::viewport(&open.session.catalog, &open.ws, size, M::now());
+        open.ws.settle(&open.session.catalog, &vp);
+    }
+
+    /// A key in the open field, before the field edits with it: esc and ^c leave or close what
+    /// the field belongs to, and in the finder ↑ ↓ ^n ^p ^j ^k move through the matches. The
+    /// rest is typing. True when it took the key.
+    pub fn field_key(&mut self, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        let Some(key) = keys::name(event) else { return false };
+        let finder = matches!(&self.screen, Screen::Workspace(open) if matches!(open.ws.mode, Mode::Finder { .. }));
+        let ours = match key.as_str() {
+            "escape" | "ctrl-c" => true,
+            "up" | "down" | "ctrl-n" | "ctrl-p" | "ctrl-j" | "ctrl-k" => finder,
+            _ => false,
+        };
+        ours && self.press(&key, tx)
     }
 
     /// Return in the open field.
@@ -235,14 +318,10 @@ impl App {
                 self.connect(target, Some(Secret::new(text)));
             }
             Screen::Workspace(open) => {
-                let viewport = {
-                    let table = open.ws.table(&open.session.catalog);
-                    layout::viewport(table, self.grid.get(), open.ws.new_rows().len(), M::now())
-                };
-                let ctx = vim::Context { catalog: &open.session.catalog, viewport, database: &open.session.target.profile.database };
-                vim::typed(&mut open.ws, &text);
-                let before = open.ws.mode.clone();
-                let commands = vim::submit(&ctx, &mut open.ws, &text);
+                let (ctx, ws) = context(open, self.grid.get());
+                vim::typed(ws, &text);
+                let before = ws.mode.clone();
+                let commands = vim::submit(&ctx, ws, &text);
                 self.after_step(&before);
                 self.run(commands, tx);
             }
@@ -408,4 +487,11 @@ enum Saved {
 /// Keys from rune, named and routed.
 pub fn on_key(app: &mut App, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     keys::name(event).is_some_and(|key| app.press(&key, tx))
+}
+
+/// What the vim reducer reads: the catalog, what fits on the grid and the database's name.
+/// Split from the workspace it changes.
+fn context(open: &mut Open, grid: [f32; 2]) -> (vim::Context<'_>, &mut Workspace) {
+    let viewport = layout::viewport(&open.session.catalog, &open.ws, grid, M::now());
+    (vim::Context { catalog: &open.session.catalog, viewport, database: &open.session.target.profile.database }, &mut open.ws)
 }

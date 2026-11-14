@@ -34,6 +34,8 @@ pub fn list(t: &Theme, m: M, profiles: &[Profile], selected: usize, error: Optio
         row().w_full().h(m.rows(m.pick(1.5, 1.0))).px(m.cols(1.0)).gap(m.cols(2.0)).center_y()
             .fill(if on { t.raised } else { Color::TRANSPARENT })
             .radius(m.pick(6.0, 0.0))
+            .on_background_press(move |app: &mut App| app.pick_connection(i, false))
+            .on_double_press(move |app: &mut App| app.pick_connection(i, true))
             .child(text(if on { "▌" } else { " " }).font(mono(12.0, 700.0)).color(t.accent).w(m.cols(1.0)))
             .child(text(&p.name).font(ui(t, 13.0, if on { 700.0 } else { 500.0 })).color(t.text).w(m.cols(18.0)).truncate())
             .child(row().w(m.cols(9.0)).child(text(label).font(mono(11.0, 700.0)).color(color)))
@@ -59,7 +61,7 @@ pub fn list(t: &Theme, m: M, profiles: &[Profile], selected: usize, error: Optio
                 .child(text("o abre una URL:  qtty postgres://usuario@host:5432/base").font(mono(11.5, 400.0)).color(t.faint))
         }))
         .child(hint_bar(t, m, keys, Some(("q", "salir"))));
-    screen(t, card)
+    screen(t, card).on_wheel(|app: &mut App, e, tx| app.wheel(e, tx))
 }
 
 pub fn password(t: &Theme, m: M, app: &App, target: &Target, error: Option<&str>) -> El {

@@ -3,25 +3,30 @@
 //! changes show over the values read, with a mark in the gutter: `+` new, `~` changed, `-` to
 //! delete, `!` refused or invalid.
 //!
+//! The mouse: a press on a cell moves there, a double press edits it, and a column header's
+//! right edge drags to resize the column.
+//!
 //! Each row is memoised on what it shows, so moving the cursor rebuilds two rows and scrolling
 //! builds only the rows that come into view.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use rune::{Align, Color, El, col, el, memo, row, text};
+use rune::{Align, Color, Cursor, Drag, El, Phase, col, el, memo, row, text};
 
-use super::layout::{GUTTER, column_widths};
+use super::layout::GUTTER;
 use super::present::{display, short_type, value_color};
 use super::theme::{M, Style, Theme, mono, ui};
-use crate::db::catalog::{Catalog, Table, ValueKind};
+use crate::app::App;
+use crate::db::catalog::{Catalog, Oid, Table, ValueKind};
+use crate::keys::vim::Pointer;
 use crate::domain::change_set::{self, Pending, RowChange};
 use crate::state::workspace::{Mode, Viewport, Workspace};
 
 pub fn view(t: &Theme, m: M, style: Style, catalog: &Catalog, ws: &Workspace, vp: &Viewport) -> El {
     let frame = col().key("grid").grow(1.0).min_w(0.0).h_full().fill(t.bg).clip_rounded(0.0);
     let Some(table) = ws.table(catalog) else { return frame };
-    let widths = column_widths(table);
+    let widths = &vp.widths;
     let left = ws.left.max(1);
     let count = (vp.cols_from(left) + 1).min(table.columns.len().saturating_sub(left));
     let mut visible: Vec<usize> = Vec::with_capacity(count + 1);
@@ -37,21 +42,21 @@ pub fn view(t: &Theme, m: M, style: Style, catalog: &Catalog, ws: &Workspace, vp
     let fresh = ws.new_rows();
     let pinned = fresh.len() as isize;
     let rows = ws.buffer.rows.iter().enumerate().skip(ws.top).take(vp.rows);
-    let ctx = RowCtx { t, m, style, table, widths: &widths, visible: &visible };
+    let ctx = RowCtx { t, m, style, table, widths, visible: &visible };
 
     frame
-        .child(head(t, m, catalog, table, &widths, &visible, ws.col))
+        .child(head(t, m, catalog, table, widths, &visible, ws.col))
         .child(el().w_full().h(m.hair).fill(t.line))
         .children(fresh.iter().enumerate().map(|(i, (id, pending))| {
             let r = i as isize - pinned;
             let cursor = (r == ws.row).then_some(ws.col);
-            grid_row(&ctx, &format!("n{id}"), None, Some(pending), cursor, selected(r))
+            grid_row(&ctx, &format!("n{id}"), r, None, Some(pending), cursor, selected(r))
         }))
         .children(rows.map(|(i, read)| {
             let r = i as isize;
             let pending = if ws.changes.is_empty() { None } else { ws.changes.get(&change_set::row_id(table, read)) };
             let cursor = (r == ws.row).then_some(ws.col);
-            grid_row(&ctx, &format!("r{i}"), Some(read), pending, cursor, selected(r))
+            grid_row(&ctx, &format!("r{i}"), r, Some(read), pending, cursor, selected(r))
         }))
         .children(ws.buffer.rows.is_empty().then(|| placeholder(t, m, ws)))
 }
@@ -67,14 +72,30 @@ fn head(t: &Theme, m: M, catalog: &Catalog, table: &Table, widths: &[f32], visib
                 Some((target, _)) => format!("→ {}", catalog.table(*target).map_or("?", |t| t.name.as_str())),
                 None => short_type(&column.ty),
             };
-            col().w(m.cols(widths[ci])).h_full().px(m.cols(1.0)).justify_center()
-                .fill(if active { t.cursor_row } else { Color::TRANSPARENT })
+            let label = col().grow(1.0).min_w(0.0).h_full().pl(m.cols(1.0)).justify_center()
                 .child(row().gap(m.cols(1.0)).min_w(0.0)
                     .child(text(&column.name).font(ui(t, 12.0, if active { 700.0 } else { 600.0 })).color(if active { t.accent } else { t.text }).min_w(0.0).truncate())
                     .children(key.then(|| text("⚷").font(mono(11.0, 700.0)).color(t.warn)))
                     .children(column.references.is_some().then(|| text("↗").font(mono(11.0, 700.0)).color(t.fk))))
-                .child(text(format!("{below}{}", if column.nullable { "" } else { " !" })).font(mono(10.5, 400.0)).color(if column.references.is_some() { t.fk } else { t.faint }).truncate())
+                .child(text(format!("{below}{}", if column.nullable { "" } else { " !" })).font(mono(10.5, 400.0)).color(if column.references.is_some() { t.fk } else { t.faint }).truncate());
+            row().w(m.cols(widths[ci])).h_full().fill(if active { t.cursor_row } else { Color::TRANSPARENT })
+                .child(label)
+                .child(grip(t, m, table.oid, ci, widths[ci]))
         }))
+}
+
+/// The right edge of a column's header: dragging it sets the column's width, a double press
+/// gives back the width from its type.
+fn grip(t: &Theme, m: M, table: Oid, ci: usize, width: f32) -> El {
+    let cw = m.cw;
+    row().w(m.cols(1.0)).h_full().justify_end().cursor(Cursor::ResizeColumn)
+        .child(el().w(m.pick(1.0, 0.0)).h_full().fill(t.line))
+        .on_drag(move |app: &mut App, d: &mut Drag, _| match d.phase {
+            Phase::Down => d.data = width,
+            Phase::Up if d.cancelled() => app.resize(table, ci, Some(d.data)),
+            _ => app.resize(table, ci, Some(d.data + d.dx / cw)),
+        })
+        .on_double_press(move |app: &mut App| app.resize(table, ci, None))
 }
 
 struct RowCtx<'a> {
@@ -100,11 +121,14 @@ fn mark(t: &Theme, pending: Option<&Pending>) -> (&'static str, Color) {
 }
 
 /// One row: what was read (`read`, None for a new row) with the pending change over it.
-fn grid_row(ctx: &RowCtx, id: &str, read: Option<&crate::db::rows::Row>, pending: Option<&Pending>, cursor: Option<usize>, selected: bool) -> El {
+/// `r` is its row number for the cursor (negative for new rows). A press on a cell moves the
+/// cursor there; a double press edits it.
+fn grid_row(ctx: &RowCtx, id: &str, r: isize, read: Option<&crate::db::rows::Row>, pending: Option<&Pending>, cursor: Option<usize>, selected: bool) -> El {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     read.map(|r| Arc::as_ptr(r) as usize).hash(&mut h);
     pending.map(|p| format!("{p:?}")).hash(&mut h);
-    (cursor, selected, ctx.visible, ctx.style as u8, ctx.m.cw.to_bits(), ctx.table.oid).hash(&mut h);
+    (r, cursor, selected, ctx.visible, ctx.style as u8, ctx.m.cw.to_bits(), ctx.table.oid).hash(&mut h);
+    ctx.widths.iter().for_each(|w| w.to_bits().hash(&mut h));
     memo(id, h.finish(), || {
         let RowCtx { t, m, table, widths, visible, .. } = *ctx;
         let (g, gc) = mark(t, pending);
@@ -139,6 +163,8 @@ fn grid_row(ctx: &RowCtx, id: &str, read: Option<&crate::db::rows::Row>, pending
                     label = label.w_full().align(Align::End);
                 }
                 row().w(m.cols(widths[ci])).h(m.rows(1.0)).px(m.cols(1.0)).center_y().fill(cell_bg).radius(m.pick(3.0, 0.0)).child(label)
+                    .on_background_press_tx(move |app: &mut App, tx| app.pointer(Pointer::Cell { row: r, col: ci, edit: false }, tx))
+                    .on_double_press_tx(move |app: &mut App, tx| app.pointer(Pointer::Cell { row: r, col: ci, edit: true }, tx))
             }))
     })
 }

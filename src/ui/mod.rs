@@ -32,6 +32,7 @@ pub fn field(t: &Theme, app: &App, style: TextStyle) -> El {
         .caret(t.accent, t.selection)
         .on_edit(|s: &mut App| &mut s.field)
         .on_submit(|s: &mut App, tx| s.submit(tx))
+        .on_input_key(|s: &mut App, ev, tx| s.field_key(ev, tx))
 }
 
 /// A one-line field in the data font.

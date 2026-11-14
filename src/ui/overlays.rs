@@ -3,12 +3,13 @@
 
 use rune::{Color, El, col, el, row, text};
 
-use super::layout::{GUTTER, HEAD_ROWS, SIDEBAR, column_widths};
+use super::layout::{GUTTER, HEAD_ROWS, SIDEBAR};
 use super::present::{ChangeKind, HELP, Hint, ReviewLine, changes_text, compact, review_lines, short_type};
-use super::theme::{M, Theme, backdrop, hairline, hint_bar, modal_card, mono, scrim, section, ui};
+use super::theme::{M, Theme, backdrop, dismiss, hairline, hint_bar, modal_card, mono, scrim, section, ui};
 use super::{field, line_field};
 use crate::app::App;
 use crate::db::catalog::Catalog;
+use crate::keys::vim::Pointer;
 use crate::state::table_finder;
 use crate::state::workspace::{Edit, Viewport, Workspace};
 
@@ -16,7 +17,7 @@ use crate::state::workspace::{Edit, Viewport, Workspace};
 pub fn cell_editor(t: &Theme, m: M, app: &App, catalog: &Catalog, ws: &Workspace, edit: &Edit, vp: &Viewport) -> El {
     let Some(table) = catalog.table(edit.target.table) else { return el() };
     let column = &table.columns[edit.col];
-    let widths = column_widths(table);
+    let widths = &vp.widths;
     let left = ws.left.max(1);
     let rule = if t.lines { 1.0 } else { m.hair };
     let grid_x = if ws.sidebar { m.cols(SIDEBAR) + rule } else { 0.0 };
@@ -75,6 +76,7 @@ pub fn finder(t: &Theme, m: M, app: &App, catalog: &Catalog, ws: &Workspace, sel
         let hits = table_finder::hits(query, &table.name);
         row().w_full().h(m.rows(1.0)).px(m.cols(1.0)).gap(m.cols(1.0)).center_y()
             .fill(if on { t.raised } else { Color::TRANSPARENT })
+            .on_background_press_tx(move |app: &mut App, tx| app.pointer(Pointer::Pick(i), tx))
             .child(text(if on { "▌" } else { " " }).font(mono(12.0, 700.0)).color(t.accent).w(m.cols(1.0)))
             .child(row().grow(1.0).min_w(0.0).clip_rounded(0.0).children(table.name.chars().zip(hits).map(|(c, hit)| {
                 text(c.to_string()).font(ui(t, 12.5, if hit { 700.0 } else { 450.0 })).color(if hit { t.accent } else if on { t.text } else { t.muted })
@@ -108,6 +110,7 @@ pub fn references(t: &Theme, m: M, catalog: &Catalog, ws: &Workspace, selected: 
             let cols = inc.foreign_key.columns.iter().map(|&c| source.and_then(|s| s.columns.get(c)).map_or("?", |c| c.name.as_str())).collect::<Vec<_>>().join(", ");
             let on = i == selected;
             row().w_full().h(m.rows(1.0)).px(m.cols(1.0)).gap(m.cols(2.0)).center_y().fill(if on { t.raised } else { Color::TRANSPARENT })
+                .on_background_press_tx(move |app: &mut App, tx| app.pointer(Pointer::Pick(i), tx))
                 .child(text(if on { "▌" } else { " " }).font(mono(12.0, 700.0)).color(t.accent).w(m.cols(1.0)))
                 .child(text(source.map_or_else(|| "?".into(), |s| s.qualified())).font(mono(12.5, if on { 650.0 } else { 400.0 })).color(t.text).min_w(0.0).truncate())
                 .child(text(cols).font(mono(11.5, 400.0)).color(t.fk))
@@ -172,7 +175,7 @@ pub fn review(t: &Theme, m: M, catalog: &Catalog, ws: &Workspace, scroll: usize)
         .child(scrim(0.35))
         .child(col().absolute(0.0, 0.0).w_full().h_full()
             .child(el().w_full().h(m.rows(1.0)))
-            .child(row().w_full().grow(1.0).min_h(0.0).child(el().grow(1.0)).child(panel))
+            .child(row().w_full().grow(1.0).min_h(0.0).child(el().grow(1.0).h_full().on_background_press_tx(dismiss)).child(panel.on_background_press(|_: &mut App| {})))
             .child(el().w_full().h(m.rows(1.0))))
 }
 

@@ -6,15 +6,19 @@ use rune::{Color, El, col, el, row, text};
 
 use super::present::{SheetEntry, compact, display, lock_label, num, sheet_entries, short_type, title_of, value_color};
 use super::theme::{M, Theme, backdrop, hairline, hint_bar, modal_card, mono, section, ui};
+use crate::app::App;
 use crate::db::catalog::{Catalog, Table};
+use crate::keys::vim::Pointer;
 use crate::state::workspace::Workspace;
 
-pub fn view(t: &Theme, m: M, catalog: &Catalog, ws: &Workspace) -> El {
+/// `height`: the window's, in points.
+pub fn view(t: &Theme, m: M, catalog: &Catalog, ws: &Workspace, height: f32) -> El {
     let (Some(table), Some(read)) = (ws.table(catalog), ws.row_at(ws.row)) else { return el() };
     let pending = ws.changes.get(&crate::domain::change_set::row_id(table, read));
     let entries = sheet_entries(table);
-    // Room for the attributes: the window less the title, footer and margins.
-    let fits = 26usize;
+    // Room for the attributes, a row each: the window less the header and status line, the
+    // card's title, toast and footer, and the margins around it.
+    let fits = ((height / m.rh) as usize).saturating_sub(m.pick(10.0, 8.0) as usize).max(4);
     let cursor = entries.iter().position(|e| matches!(e, SheetEntry::Attr(c) if *c == ws.col)).unwrap_or(0);
     let start = cursor.saturating_sub(fits / 2).min(entries.len().saturating_sub(fits));
 
@@ -27,6 +31,7 @@ pub fn view(t: &Theme, m: M, catalog: &Catalog, ws: &Workspace) -> El {
         let mark = if table.key.contains(&ci) { "⚷" } else if column.references.is_some() { "↗" } else { "" };
         row().w_full().min_h(m.rows(1.0)).px(m.cols(1.0)).gap(m.cols(1.0)).items_start()
             .fill(if on { t.cursor_row } else { Color::TRANSPARENT })
+            .on_background_press_tx(move |app: &mut App, tx| app.pointer(Pointer::Field(ci), tx))
             .child(text(if on { "▌" } else { " " }).font(mono(12.0, 700.0)).color(t.accent).w(m.cols(1.0)).h(m.rows(1.0)))
             .child(row().w(m.cols(18.0)).h(m.rows(1.0)).center_y().child(text(&column.name).font(ui(t, 12.0, if on { 650.0 } else { 500.0 })).color(if on { t.accent } else { t.muted }).truncate()))
             .child(col().grow(1.0).min_w(0.0).py(m.pick(m.rows(0.18), 0.0))

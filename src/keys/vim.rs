@@ -2,7 +2,7 @@
 //! commands to run (load a page, cancel, check a value, save, copy, quit). Keys are named as
 //! `keys::name` names them: "j", "G", "ctrl-d", "space", "escape", "enter", "tab".
 
-use crate::db::catalog::{Catalog, Incoming, Table};
+use crate::db::catalog::{Catalog, Incoming, Oid, Table};
 use crate::db::rows::{MAX_CELL, Match, PageRequest, Paging, View, ident, literal, paging_of};
 use crate::state::row_buffer::RowBuffer;
 use crate::state::table_finder;
@@ -65,6 +65,75 @@ pub fn typed(ws: &mut Workspace, text: &str) {
         *query = text.to_owned();
         *selected = 0;
     }
+}
+
+/// What the mouse did, in the workspace's terms. The mouse only helps: each one does what a
+/// key does.
+#[derive(Clone, Copy, Debug)]
+pub enum Pointer {
+    /// A press on a grid cell; `edit` on the second press of a double click.
+    Cell { row: isize, col: usize, edit: bool },
+    /// A press on a table in the list.
+    Table(Oid),
+    /// The wheel, in rows and columns (positive: down and right).
+    Scroll { rows: isize, cols: isize },
+    /// A press on an item of a list in a modal: the finder's tables, `gr`'s references.
+    Pick(usize),
+    /// A press on an attribute of the row sheet.
+    Field(usize),
+    /// A press outside a modal, on the dim around it: esc.
+    Dismiss,
+}
+
+pub fn pointer(ctx: &Context, ws: &mut Workspace, p: Pointer) -> Out {
+    let mut out = Vec::new();
+    let on_grid = matches!(ws.mode, Mode::Normal | Mode::Visual { .. }) && !ws.sheet;
+    match p {
+        Pointer::Dismiss => step(ctx, ws, "escape", &mut out),
+        Pointer::Cell { row, col, edit } if on_grid => {
+            (ws.row, ws.col, ws.focus, ws.prefix) = (row, col, Focus::Grid, Prefix::None);
+            ws.toast.clear();
+            ws.settle(ctx.catalog, &ctx.viewport);
+            if edit && ws.mode == Mode::Normal {
+                begin_edit(ctx, ws, false, &mut out);
+            }
+        }
+        Pointer::Table(oid) if on_grid => {
+            (ws.focus, ws.prefix) = (Focus::Tables, Prefix::None);
+            if ws.table != Some(oid) {
+                ws.open(oid);
+            }
+        }
+        // On the grid the wheel scrolls and the cursor goes along, as ^e ^y with it on screen.
+        Pointer::Scroll { rows, cols } if on_grid => {
+            if ws.row >= 0 {
+                ws.top = ws.top.saturating_add_signed(rows);
+                ws.row = (ws.row + rows).max(0);
+            }
+            ws.col = ws.col.saturating_add_signed(cols);
+            ws.prefix = Prefix::None;
+            ws.settle(ctx.catalog, &ctx.viewport);
+        }
+        // Over a modal it moves as ↑ ↓ do there.
+        Pointer::Scroll { rows, .. } => {
+            let key = if rows > 0 { "down" } else { "up" };
+            for _ in 0..rows.unsigned_abs() {
+                step(ctx, ws, key, &mut out);
+            }
+        }
+        Pointer::Pick(i) => match &mut ws.mode {
+            // The app submits the finder's field after this.
+            Mode::Finder { selected, .. } => *selected = i,
+            Mode::References { selected } => {
+                *selected = i;
+                step(ctx, ws, "enter", &mut out);
+            }
+            _ => {}
+        },
+        Pointer::Field(col) if ws.sheet => ws.col = col,
+        _ => {}
+    }
+    finish(ctx, ws, out)
 }
 
 fn unsaved(ws: &Workspace) -> String {

@@ -8,7 +8,10 @@ use std::sync::OnceLock;
 
 use rune::color::hex;
 use rune::tok::Family;
-use rune::{Color, El, TextStyle, cells_mode, col, el, row, text};
+use rune::{Color, El, TextStyle, Tx, cells_mode, col, el, row, text};
+
+use crate::app::App;
+use crate::keys::vim::Pointer;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Style {
@@ -191,10 +194,17 @@ pub fn modal_card(t: &Theme, m: M, cols: f32) -> El {
 
 /// Dims what is under a modal and holds it: centred, or near the top for pickers. The dim is an
 /// element of its own under the card's layer.
+/// A press on the dim closes the modal, as esc does; one on the card stays in it.
 pub fn backdrop(m: M, card: El, top: bool) -> El {
-    let layer = col().absolute(0.0, 0.0).w_full().h_full().items_center();
+    let card = card.on_background_press(|_: &mut App| {});
+    let layer = col().absolute(0.0, 0.0).w_full().h_full().items_center().on_background_press_tx(dismiss);
     let layer = if top { layer.pt(m.rows(4.0)).child(card) } else { layer.justify_center().child(card) };
     el().absolute(0.0, 0.0).w_full().h_full().child(scrim(0.55)).child(layer)
+}
+
+/// A press outside a modal or panel: esc.
+pub fn dismiss(app: &mut App, tx: &mut Tx) {
+    app.pointer(Pointer::Dismiss, tx);
 }
 
 /// A dim over everything under it.

@@ -9,6 +9,7 @@ use super::theme::{M, Theme, chip, key_hint, mono, rule_v, ui};
 use super::{grid, line_field, overlays, sheet};
 use crate::app::{App, Open};
 use crate::db::catalog::Catalog;
+use crate::keys::vim::Pointer;
 use crate::state::workspace::{Focus, Mode, Prefix, Workspace};
 
 pub fn view(t: &Theme, m: M, app: &App, open: &Open, cx: &mut Cx<App>) -> El {
@@ -17,7 +18,7 @@ pub fn view(t: &Theme, m: M, app: &App, open: &Open, cx: &mut Cx<App>) -> El {
     // The keys need what fits: the grid's size, as laid out.
     let size = cx.layout_size("grid").unwrap_or([m.cols(120.0), m.rows(30.0)]);
     app.grid.set(size);
-    let vp = viewport(ws.table(catalog), size, ws.new_rows().len(), m);
+    let vp = viewport(catalog, ws, size, m);
 
     let body = row().grow(1.0).min_h(0.0).w_full()
         .children(ws.sidebar.then(|| sidebar(t, m, catalog, ws, size[1])))
@@ -35,10 +36,11 @@ pub fn view(t: &Theme, m: M, app: &App, open: &Open, cx: &mut Cx<App>) -> El {
         Mode::Help { scroll } => Some(overlays::help(t, m, *scroll)),
         Mode::Finder { selected, .. } => Some(overlays::finder(t, m, app, catalog, ws, *selected)),
         Mode::References { selected } => Some(overlays::references(t, m, catalog, ws, *selected)),
-        _ if ws.sheet => Some(sheet::view(t, m, catalog, ws)),
+        _ if ws.sheet => Some(sheet::view(t, m, catalog, ws, cx.layout_size("root").map_or(size[1], |s| s[1]))),
         _ => None,
     };
     col().key("root").w_full().h_full().fill(t.bg)
+        .on_wheel(|app: &mut App, e, tx| app.wheel(e, tx))
         .child(header(t, m, open))
         .child(body)
         .child(bottom)
@@ -85,6 +87,10 @@ fn sidebar(t: &Theme, m: M, catalog: &Catalog, ws: &Workspace, height: f32) -> E
         items.push(
             row().h(m.rows(1.0)).px(m.cols(1.0)).gap(m.cols(1.0)).center_y()
                 .fill(if current { t.raised } else { Color::TRANSPARENT })
+                .on_background_press_tx({
+                    let oid = table.oid;
+                    move |app: &mut App, tx| app.pointer(Pointer::Table(oid), tx)
+                })
                 .child(text(if current { "▌" } else { " " }).font(mono(12.0, 700.0)).color(if focused { t.accent } else { t.faint }).w(m.cols(1.0)))
                 .child(text(&table.name).font(ui(t, 12.5, if current { 650.0 } else { 450.0 })).color(name_color).grow(1.0).min_w(0.0).truncate())
                 .children(lock_label(table).map(|l| text(l).font(ui(t, 10.5, 400.0)).color(t.faint)))

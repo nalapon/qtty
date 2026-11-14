@@ -6,6 +6,8 @@
 //! New rows sit pinned above the grid; the cursor reaches them with negative row numbers (-1
 //! is the one right above the first loaded row).
 
+use std::collections::HashMap;
+
 use crate::db::catalog::{Catalog, Oid, Table};
 use crate::db::rows::{Match, Page, PageRequest, Paging, Row, View, paging_of};
 use crate::domain::change_set::{self, ChangeSet, Pending as PendingChange};
@@ -166,6 +168,8 @@ pub struct Workspace {
     pub saving: bool,
     /// Numbers reads, so an answer is matched to the read that asked for it.
     pub reads: u64,
+    /// Column widths dragged by hand, in cells, per table and column.
+    pub widths: HashMap<(Oid, usize), f32>,
 }
 
 /// Rows from the edge of the buffer at which the next page is requested.
@@ -202,6 +206,7 @@ impl Workspace {
             locked,
             saving: false,
             reads: 0,
+            widths: HashMap::new(),
         }
     }
 

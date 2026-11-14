@@ -1,9 +1,11 @@
 //! The grid's measures, in cells: column widths, the header and gutter, and how many rows and
 //! columns fit. The views draw with them and the keys get the same numbers (`viewport`).
 
+use std::collections::HashMap;
+
 use super::theme::M;
-use crate::db::catalog::{Column, Table, ValueKind};
-use crate::state::workspace::Viewport;
+use crate::db::catalog::{Catalog, Column, Oid, Table, ValueKind};
+use crate::state::workspace::{Viewport, Workspace};
 
 /// The table list's width, in cells.
 pub const SIDEBAR: f32 = 28.0;
@@ -39,14 +41,15 @@ fn column_width(column: &Column) -> f32 {
     width.max(header).min(40.0)
 }
 
-/// Every column's width, in cells.
-pub fn column_widths(table: &Table) -> Vec<f32> {
-    table.columns.iter().map(column_width).collect()
+/// Every column's width, in cells: a width dragged by hand, or one from its type and name.
+pub fn column_widths(table: &Table, dragged: &HashMap<(Oid, usize), f32>) -> Vec<f32> {
+    table.columns.iter().enumerate().map(|(i, c)| dragged.get(&(table.oid, i)).copied().unwrap_or_else(|| column_width(c))).collect()
 }
 
-/// How much of the grid fits in `size` (points): `pinned` new rows take its height.
-pub fn viewport(table: Option<&Table>, size: [f32; 2], pinned: usize, m: M) -> Viewport {
-    let widths = table.map(column_widths).unwrap_or_default();
+/// How much of the grid fits in `size` (points), under the header and the pinned new rows.
+pub fn viewport(catalog: &Catalog, ws: &Workspace, size: [f32; 2], m: M) -> Viewport {
+    let widths = ws.table(catalog).map(|t| column_widths(t, &ws.widths)).unwrap_or_default();
+    let pinned = ws.new_rows().len();
     let body = size[1] - m.rows(HEAD_ROWS) - m.hair;
     let rows = ((body / m.rh).floor() as isize - pinned as isize).max(1) as usize;
     let avail = size[0] / m.cw - GUTTER - widths.first().copied().unwrap_or(0.0);
