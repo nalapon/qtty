@@ -1,7 +1,7 @@
 namespace qtty
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, PQ } {
+    provide { std.sys.Host, Credentials, crypto.Unaudited, tls.Unaudited, Postgres } {
         let target = ""
         let headless = false
         let tui = false
@@ -46,9 +46,9 @@ pub fn main() -> u8 {
             return 2
         }
         if scripted {
-            return provide { ui.WindowHost } { tooling(target,tools) }
+            return provide { ui.WindowHost, LiveLogin } { tooling(target,tools) }
         }
-        if headless { return agent(target) }
+        if headless { return provide { LiveLogin } { agent(target) } }
         provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, terminal.TermWakeSys } {
             let input = std.sync.Channel.new<Event>(0)
             let output = std.sync.Channel.new<(u64,Screen)>(2)
@@ -60,9 +60,9 @@ pub fn main() -> u8 {
                 }
             }
             scope {
-                let task = fork { worker(input,output,.None) }
+                let task = fork { provide { LiveLogin } { worker(input,output,.None) } }
                 let code = provide { ui.WindowHost } { window(target,input,output) }
-                PQ.cancel()
+                Database.cancel() ?? ()
                 std.sync.Channel.close(input)
                 std.sync.Channel.close(output)
                 std.tasks.Task.join_ok(move task)

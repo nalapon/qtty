@@ -59,7 +59,7 @@ priv fn Pointer.mouse(mut m: Pointer, f: Screen, l: TermLayout, x: u64, y: u64, 
             return .Some(.Key("escape"))
         }
         if y >= l.panel_y+2 && y < l.panel_y+2+l.count &&
-            (f.panel == "Conexiones" || f.panel == "TABLA" || f.panel == "Referencias") {
+            f.selectable {
             return .Some(.Pick(l.first+y-l.panel_y-2))
         }
         return .None
@@ -88,7 +88,7 @@ priv fn Pointer.mouse(mut m: Pointer, f: Screen, l: TermLayout, x: u64, y: u64, 
 
 pub fn decode_tui(mut pointer: Pointer, f: Screen, screen: terminal.Screen, event: terminal.Event, now: u64) -> Option<Event> {
     match event {
-        .Key { code,mods,kind,.. } => if kind == terminal.KEY_RELEASE { .None } else { key_event(code,mods) }
+        .Key { code,mods,kind,.. } => if kind == terminal.KEY_RELEASE { .None } else if code == terminal.KEY_ENTER && f.review_id != 0 { .Some(.Confirm(f.review_id)) } else { key_event(code,mods) }
         .Paste { span } => {
             let start = span.off.to_u64()
             let end = start+span.len.to_u64()

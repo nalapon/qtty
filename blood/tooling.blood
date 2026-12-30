@@ -17,12 +17,13 @@ priv struct Action {
 
 priv fn draw_frame(state: WindowState, mut v: ui.View<Event>) { draw(ui.app.MAIN,state,mut v) }
 
-priv fn replay(mut d: Desktop, script: str) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+priv fn replay(mut d: Desktop, script: str) needs { Database, Login, std.sys.Env, std.sys.Fs } fails { Problem } {
     let source = std.sys.Fs.read_text(script) ?? ""
     let actions = std.json.decode<Vec<Action>>(source) catch { std.json.Bad { .. } => fail problem("Script inválido") }
     let scene = ui.Scene.open<Event>(1024,1440.0,900.0)
     let shell = ui.Window.headless(.Dark)
     scene.prefer(.Instant)
+    let shown: u64 = 0
     for a in actions {
         if d.quit { break }
         match a.kind {
@@ -31,7 +32,10 @@ priv fn replay(mut d: Desktop, script: str) needs { PQ, std.sys.Env, std.sys.Pro
                 if key == "space" { key = " " }
                 if a.shift { key = std.text.upper(key) }
                 if a.ctrl { key = "ctrl-$key" }
-                d.handle(.Key(move key))?
+                if key == "enter" && d.mode == .Review && shown != 0 {
+                    d.handle(.Confirm(shown))?
+                    shown = 0
+                } else { d.handle(.Key(move key))? }
             }
             "text" | "type" => { for ch in a.text.chars() { d.handle(.Text(std.text.from_scalar(ch)))? } }
             "tap" | "wheel" => {
@@ -49,7 +53,12 @@ priv fn replay(mut d: Desktop, script: str) needs { PQ, std.sys.Env, std.sys.Pro
                 }
                 for e in move state.events { d.handle(move e)? }
             }
-            "wait" => ()
+            "wait" => {
+                let state = WindowState { frame: d.screen() }
+                scene.invalidate()
+                let _ = scene.step_with(state,mut shell,ui.OutlineText {},draw_frame)
+                shown = state.frame.review_id
+            }
             _ => fail problem("Evento desconocido: ${a.kind}")
         }
     }
@@ -82,7 +91,7 @@ priv fn capture(state: WindowState, path: str) needs { ui.WindowHost, std.sys.Fs
     std.sys.Fs.write(path,png) catch { std.sys.IoError { .. } => fail problem("No se pudo escribir $path") }
 }
 
-pub fn tooling(target: str, tools: Tools) -> u8 needs { PQ, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
+pub fn tooling(target: str, tools: Tools) -> u8 needs { Database, Login, std.sys.Env, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
     let d = Desktop { width: 1440.0, height: 30 }
     defer d.s.close()
     try {
@@ -94,7 +103,7 @@ pub fn tooling(target: str, tools: Tools) -> u8 needs { PQ, std.sys.Env, std.sys
         if !d.s.changes.is_empty() { return 1 }
         0
     } catch {
-        Problem { message } => { std.sys.Stdio.eprintln(message)
+        Problem { message, .. } => { std.sys.Stdio.eprintln(message)
             1 }
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("No se pudo escribir el árbol")
             1 }

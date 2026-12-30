@@ -1,55 +1,15 @@
-// libpq borrows the parameter pointers for the duration of PQexecParams.
-#if __has_include(<libpq-fe.h>)
-#include <libpq-fe.h>
-#elif defined(__APPLE__)
-#include "/opt/homebrew/opt/libpq/include/libpq-fe.h"
-#else
-#include <postgresql/libpq-fe.h>
-#endif
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdatomic.h>
-#include <stdio.h>
 
-PGresult *qtty_exec(PGconn *db, const char *sql, const char *data, size_t size, int count) {
-    if (count < 0 || count > 65535) return NULL;
-    const char **values = count ? calloc(count, sizeof(*values)) : NULL;
-    if (count && !values) return NULL;
-    for (int i = 0; i < count; ++i) {
-        const char *end = memchr(data, 0, size);
-        if (!end) { free(values); return NULL; }
-        values[i] = data;
-        size -= (size_t)(end + 1 - data);
-        data = end + 1;
-    }
-    PGresult *res = PQexecParams(db, sql, count, NULL, values, NULL, NULL, 0);
-    free(values);
-    return res;
+#if !defined(_WIN32)
+#include <sys/stat.h>
+int qtty_private_file(const char *path) {
+    struct stat s;
+    return stat(path, &s) == 0 && S_ISREG(s.st_mode) && !(s.st_mode & 077);
 }
-
-const char *qtty_option(PQconninfoOption *opts, const char *key) {
-    for (; opts->keyword; ++opts)
-        if (!strcmp(opts->keyword, key)) return opts->val;
-    return NULL;
-}
-
-PQconninfoOption *qtty_url(const char *url) { return PQconninfoParse(url, NULL); }
-
-// The window may interrupt the worker's current read, never a save.
-static _Atomic(PGcancel *) current;
-void qtty_read_start(PGconn *db) { atomic_store(&current, PQgetCancel(db)); }
-void qtty_read_end(void) {
-    PGcancel *token = atomic_exchange(&current, NULL);
-    if (token) PQfreeCancel(token);
-}
-void qtty_cancel(void) {
-    PGcancel *token = atomic_exchange(&current, NULL);
-    if (!token) return;
-    char error[256];
-    PQcancel(token, error, sizeof(error));
-    PQfreeCancel(token);
-}
+#else
+int qtty_private_file(const char *path) { (void)path; return 1; }
+#endif
 
 #ifdef __APPLE__
 #include <Security/Security.h>

@@ -1,6 +1,13 @@
 namespace qtty
 
-pub fn worker(input: std.sync.Channel<Event>, output: std.sync.Channel<(u64,Screen)>, wake: Option<terminal.Waker>) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs, terminal.TermWakeSys } {
+pub fn interrupt_read(move event: Event, frame: Screen) -> Event needs { Database } {
+    if (event is .Pick(_) && frame.panel == "") || (event is .Key(key) && key == "escape") {
+        Database.cancel() catch { Problem { message, .. } => return .Notice("Error al cancelar: $message") }
+    }
+    event
+}
+
+pub fn worker(input: std.sync.Channel<Event>, output: std.sync.Channel<(u64,Screen)>, wake: Option<terminal.Waker>) needs { Database, Login, std.sys.Env, std.sys.Fs, terminal.TermWakeSys } {
     let d = Desktop {}
     defer d.s.close()
     loop {
@@ -8,7 +15,7 @@ pub fn worker(input: std.sync.Channel<Event>, output: std.sync.Channel<(u64,Scre
         let count: u64 = 1
         // Process a burst of input in order, then send just the final viewport.
         loop {
-            d.handle(move event) catch { Problem { message } => d.note = move message }
+            d.handle(move event) catch { Problem { message, .. } => d.note = move message }
             if d.quit || d.copied.is_some() || count >= 64 { break }
             let .Ok(next) = input.try_recv() else { break }
             count += 1
@@ -38,7 +45,7 @@ priv fn update(mut state: WindowState, move ev: Event, mut cmds: ui.Cmds<Event>)
     state.pending += 1
 }
 
-pub fn window(target: str, input: std.sync.Channel<Event>, output: std.sync.Channel<(u64,Screen)>) -> u8 needs { PQ, ui.WindowHost } {
+pub fn window(target: str, input: std.sync.Channel<Event>, output: std.sync.Channel<(u64,Screen)>) -> u8 needs { Database, ui.WindowHost } {
     let runner = ui.app.Runner.open<ui.app.Main,Event>()
     defer runner.close()
     let state = WindowState {}
@@ -46,9 +53,8 @@ pub fn window(target: str, input: std.sync.Channel<Event>, output: std.sync.Chan
     while runner.next(mut state,shell,draw,update) {
         let host = runner.window_handle(ui.app.MAIN)
         for event in move state.events {
-            if event is .Pick(_) && state.frame.panel == "" { PQ.cancel() }
+            event = interrupt_read(move event,state.frame)
             if event is .Key(k) {
-                if k == "escape" { PQ.cancel() }
                 if k == "paste" {
                     let text = ui.engine.host_clipboard_read(host) ?? ""
                     let _ = input.send(.Text(move text))

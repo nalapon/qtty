@@ -1,7 +1,7 @@
 namespace qtty
 
 pub fn run_tui(target: str, input: std.sync.Channel<Event>, output: std.sync.Channel<(u64,Screen)>) -> u8
-    needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+    needs { Database, Credentials, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
         std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
     let host = terminal.Host.open()
     if !host.is_tty() {
@@ -18,9 +18,9 @@ pub fn run_tui(target: str, input: std.sync.Channel<Event>, output: std.sync.Cha
     }
     let waker = wake.waker()
     scope {
-        let task = fork { worker(input,output,.Some(waker)) }
+        let task = fork { provide { LiveLogin } { worker(input,output,.Some(waker)) } }
         let code = term_loop(mut host,wake,target,input,output)
-        PQ.cancel()
+        Database.cancel() ?? ()
         std.sync.Channel.close(input)
         std.sync.Channel.close(output)
         let rc = terminal.Host.close(move host)
@@ -56,7 +56,7 @@ priv fn pan_panel(f: Screen, l: TermLayout, pan: u64, key: str, wm: ui.tokens.Wi
 
 priv fn term_loop(mut host: terminal.Host, wake: terminal.WakeChannel, target: str,
     input: std.sync.Channel<Event>, output: std.sync.Channel<(u64,Screen)>) -> u8
-    needs { PQ, std.sys.Env, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    needs { Database, std.sys.Env, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let size = host.size()
     let screen = terminal.Screen.from_caps(terminal.caps_from_env(),.Dark,size.ws_col,size.ws_row)
     let scratch: [u8; 4096] = [0; 4096]
@@ -129,9 +129,7 @@ priv fn term_loop(mut host: terminal.Host, wake: terminal.WakeChannel, target: s
                         rev += 1
                         continue
                     }
-                    if action is .Key(key) && key == "escape" { PQ.cancel() }
-                    if action is .Pick(_) && f.panel == "" { PQ.cancel() }
-                    if input.send(move action).is_err() { return 1 }
+                    if input.send(interrupt_read(move action,f)).is_err() { return 1 }
                     if pending == 0 { busy_due = time+120000000 }
                     pending += 1
                 }

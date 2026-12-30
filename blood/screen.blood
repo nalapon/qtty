@@ -15,6 +15,8 @@ pub struct Screen {
     pub mode: str = ""
     pub prompt: str = ""
     pub panel: str = ""
+    pub selectable: bool = false
+    pub review_id: u64 = 0
     pub items: Vec<str> = []
     pub active: u64 = 0
     pub first: u64 = 0
@@ -55,13 +57,14 @@ priv fn panel(d: Desktop, mut f: Screen) {
     match d.mode {
         .Sheet => {
             f.active = s.pos.col
+            let pending: Option<u64> = if f.row < s.rows.len() { s.pending(s.rows[f.row]) } else { .None }
             for i in 0..s.schema.columns.len() {
                 let c = s.schema.columns[i]
                 let value = ""
                 if f.row < s.rows.len() {
                     let row = s.rows[f.row]
                     value = row.cells[i].clone() ?? (if row.draft != 0 { "DEFAULT" } else { "NULL" })
-                    if s.pending(row) is .Some(k) {
+                    if pending is .Some(k) {
                         for e in s.changes[k].edits { if e.col == i { value = e.value.clone() ?? "NULL" } }
                     }
                 }
@@ -80,10 +83,9 @@ priv fn panel(d: Desktop, mut f: Screen) {
             }
         }
         .Review => {
-            let queries = s.plan() ?? []
-            for i in s.order() {
-                if i < queries.len() {
-                    let q = queries[i]
+            f.review_id = d.review_id
+            if s.review is .Some(plan) {
+                for q in plan.queries {
                     if q.conflict {
                         f.review_line("Conflicto · fila actual en PostgreSQL   ${std.json.encode(q.current)}",d.width)
                     }
@@ -113,13 +115,14 @@ priv fn panel(d: Desktop, mut f: Screen) {
             }
         }
         _ => {
-            if s.db == 0 {
+            if s.database == "" {
                 f.panel = "Conexiones"
                 for p in d.list.connections { f.items.push("${p.name}     ${p.env}     ${p.user}@${p.host}/${p.database}") }
                 if f.items.is_empty() { f.items.push("Añade un perfil a connections.json o abre qtty con una URL de PostgreSQL") }
             } else { f.panel = "" }
         }
     }
+    f.selectable = s.database == "" || d.mode == .Find || d.mode == .References
     f.active = std.num.min(f.active,last(f.items.len()))
     f.first = f.active - std.num.min(f.active,std.num.min(last(d.height)/3,6))
     if f.panel != "" && f.items.is_empty() { f.items.push("Sin resultados") }

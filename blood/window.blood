@@ -139,18 +139,18 @@ priv fn overlay(f: Screen, p: Palette, mut v: ui.View<Event>) {
                 v.row_ix(i,ui.Box { style, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
                     label(mut v,f.items[i],p.text)
                 }
-                if f.panel == "TABLA" || f.panel == "Referencias" || f.panel == "Conexiones" { v.on_click(.Pick(i)) }
+                if f.selectable { v.on_click(.Pick(i)) }
             }
         }
     }
 }
 
-priv fn bindings(mut v: ui.View<Event>) {
+priv fn bindings(review_id: u64, mut v: ui.View<Event>) {
     let m = ui.Mods {}
     v.key(.Tab,m,.Key("tab"))
     v.key(.Escape,m,.Key("escape"))
     v.key(.Space,m,.Key(" "))
-    v.key(.Enter,m,.Key("enter"))
+    v.key(.Enter,m,if review_id == 0 { .Key("enter") } else { .Confirm(review_id) })
     v.key(.Backspace,m,.Key("backspace"))
     v.key(.Delete,m,.Key("delete"))
     v.key(.Down,m,.Key("down"))
@@ -204,5 +204,5 @@ pub fn draw(_id: ui.app.Main, state: WindowState, mut v: ui.View<Event>) {
             _ => .Pass
         }
     }
-    bindings(mut v)
+    bindings(f.review_id,mut v)
 }

@@ -7,7 +7,7 @@ pub const HELP: str = """
     qtty [target] [--script events.json] [--tree screen.json] [--snap screen.png]
     qtty --version
 
-    Send one JSON object per line. Each response has ok, pending, locked and data or error.
+    Send one JSON object per line. Each response has ok, pending, locked and data or error. Failures include code and sqlstate.
     Use op with these fields. Row and relation indexes start at zero.
       profiles | connect target | status | tables | open table | schema | rows [limit]
       first | last | next | previous | reload | where text | sort column [desc]
@@ -68,7 +68,7 @@ priv fn page_json(s: Session, limit: u64) -> str {
     body
 }
 
-priv fn request(mut s: Session, list: Profiles, r: Request) -> str needs { PQ, std.sys.Env, std.sys.Process } fails { Problem } {
+priv fn request(mut s: Session, list: Profiles, r: Request) -> str needs { Database, Login } fails { Problem } {
     match r.op {
         "profiles" => return std.json.encode(list)
         "connect" => s.open(r.target,list,"")?
@@ -82,11 +82,9 @@ priv fn request(mut s: Session, list: Profiles, r: Request) -> str needs { PQ, s
         "open" => s.load(Position { table: s.lookup(r.table)? },true)?
         "unlock" => s.unlock(r.input()?)?
         "review" => {
-            let queries = s.plan()?
-            let ordered: Vec<Query> = []
-            for i in s.order() { ordered.push(queries[i].clone()) }
-            s.reviewed = true
-            return std.json.encode(ordered)
+            s.prepare()?
+            let .Some(plan) = s.review else { fail problem("Sin revisión",.ReviewRequired) }
+            return std.json.encode(plan.queries)
         }
         "save" => {
             let n = s.save()?
@@ -119,7 +117,9 @@ priv fn request(mut s: Session, list: Profiles, r: Request) -> str needs { PQ, s
                 "findNext" | "findPrevious" => s.search(s.needle.clone(),if r.op == "findPrevious" { .Previous } else { .Next })?
                 "follow" => {
                     let .Some(link) = r.link else { fail problem("Falta link") }
+                    let before = s.pos.row
                     s.pos.row = r.index(s)?
+                    errdefer { s.pos.row = before }
                     s.follow(link)?
                 }
                 "value" => return std.json.encode(s.full(r.index(s)?,s.schema.index(r.column)?)?)
@@ -128,8 +128,8 @@ priv fn request(mut s: Session, list: Profiles, r: Request) -> str needs { PQ, s
                 "delete" => { s.delete(r.index(s)?)?
                     return "null" }
                 "edit" | "null" | "default" => {
-                    let value: Option<str> = if r.op == "edit" { .Some(r.input()?) } else { .None }
-                    s.edit(r.index(s)?,s.schema.index(r.column)?,value,r.op == "default")?
+                    let value: CellValue = if r.op == "edit" { .Text(r.input()?) } else if r.op == "default" { .Default } else { .Null }
+                    s.edit(r.index(s)?,s.schema.index(r.column)?,move value)?
                     return "null"
                 }
                 _ => fail problem("Operación desconocida")
@@ -140,19 +140,19 @@ priv fn request(mut s: Session, list: Profiles, r: Request) -> str needs { PQ, s
     "{\"database\":${std.json.encode(s.database)},\"tables\":${s.tables.len()}}"
 }
 
-priv fn reply(mut s: Session, list: Profiles, line: std.bytes.Bytes) -> bool needs { PQ, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn reply(mut s: Session, list: Profiles, line: std.bytes.Bytes) -> bool needs { Database, Login, std.sys.Stdio } fails { std.sys.IoError } {
     let quit = false
     let body = try {
         let r = std.json.decode<Request>(line.to_str() ?? "") catch { std.json.Bad { .. } => fail problem("JSON inválido") }
         let result = request(mut s,list,r)?
         quit = r.op == "quit"
         "\"ok\":true,\"data\":$result"
-    } catch { Problem { message } => "\"ok\":false,\"error\":${std.json.encode(message)}" }
+    } catch { Problem { message, code, sqlstate } => "\"ok\":false,\"code\":\"${code.wire()}\",\"sqlstate\":${std.json.encode(sqlstate)},\"error\":${std.json.encode(message)}" }
     std.sys.Stdio.write_out("{$body,\"pending\":${s.changes.len()},\"locked\":${s.locked}}\n")?
     quit
 }
 
-pub fn agent(target: str) -> u8 needs { PQ, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+pub fn agent(target: str) -> u8 needs { Database, Login, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     let s = Session {}
     defer s.close()
     try {
@@ -175,7 +175,7 @@ pub fn agent(target: str) -> u8 needs { PQ, std.sys.Env, std.sys.Process, std.sy
         if !line.is_empty() { let _ = reply(mut s,list,line)? }
         if s.changes.is_empty() { 0 } else { 1 }
     } catch {
-        Problem { message } => {
+        Problem { message, .. } => {
             std.sys.Stdio.eprintln(message)
             1
         }

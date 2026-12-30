@@ -42,20 +42,23 @@ class Agent(unittest.TestCase):
         return result
 
     def test_profile_lock_review_and_discard(self):
+        failed = self.send("connect", target=URL + "?sslmode=require", ok=False)
+        self.assertEqual(failed["code"], "tls")
+        self.assertNotIn(URL, failed["error"])
         self.assertTrue(self.send("connect", target="locked")["locked"])
         self.send("open", table="actor")
         page = self.send("where", text="current_setting('app.role')='agent'", limit=1)
         self.assertEqual(page["data"]["rows"][0][1], "PENELOPE")
-        self.send("delete", ok=False, row=0)
+        self.assertEqual(self.send("delete", ok=False, row=0)["code"], "read_only")
         self.send("unlock", ok=False, text="wrong")
         self.send("unlock", text="pagila")
         self.send("edit", row=0, column="first_name", text="O'Connor")
         self.send("quit", ok=False)
-        self.send("save", ok=False)
+        self.assertEqual(self.send("save", ok=False)["code"], "review_required")
         plan = self.send("review")["data"]
         self.assertEqual(plan[0]["args"][0], "O'Connor")
         self.send("edit", row=0, column="first_name", text="Another")
-        self.send("save", ok=False)
+        self.assertEqual(self.send("save", ok=False)["code"], "review_required")
         self.assertEqual(self.send("discard")["pending"], 0)
         self.send("quit")
         self.assertEqual(self.client.wait(timeout=3), 0)
@@ -67,7 +70,8 @@ class Agent(unittest.TestCase):
         self.assertEqual(len(rows), 200)
         self.assertEqual(self.send("next", limit=1)["data"]["rows"][0][0], "201")
         self.assertEqual(self.send("previous")["data"]["rows"], rows)
-        self.send("where", text="bad sql", ok=False)
+        failed = self.send("where", text="bad sql", ok=False)
+        self.assertEqual((failed["code"], failed["sqlstate"]), ("sql", "42601"))
         self.assertEqual(self.send("rows")["data"]["rows"], rows)
         self.send("edit", column="customer_id", text="0", ok=False)
         self.send("edit", row=99999, column="customer_id", text="0", ok=False)
@@ -90,7 +94,8 @@ class Agent(unittest.TestCase):
 
         def sql(query):
             return subprocess.check_output(
-                ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-d", URL, "-c", query],
+                ["docker", "exec", "qtty-postgres-1", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                 "-U", "postgres", "-d", "pagila", "-c", query],
                 env=self.env, text=True, timeout=10,
             ).strip()
 
@@ -99,6 +104,7 @@ class Agent(unittest.TestCase):
         sql(f"INSERT INTO {table} VALUES (1,'one'), (2,'two')")
         self.send("connect", target=URL)
         self.send("open", table=table)
+        self.assertEqual(self.send("edit", row=1, column="label", text="two")["pending"], 0)
         self.send("delete", row=0)
         self.send("edit", row=1, column="label", text="D'Ávila")
         self.send("insert")
@@ -106,10 +112,10 @@ class Agent(unittest.TestCase):
         self.send("edit", row=0, column="label", text="three")
         self.send("review")
         sql(f"UPDATE {table} SET label='other' WHERE id=2")
-        self.send("save", ok=False)
+        self.assertEqual(self.send("save", ok=False)["code"], "conflict")
         rows = f"SELECT * FROM {table} ORDER BY id"
         self.assertEqual(sql(rows), "1|one\n2|other")
-        self.send("save", ok=False)
+        self.assertEqual(self.send("save", ok=False)["code"], "review_required")
         plan = self.send("review")["data"]
         self.assertTrue(plan[1]["conflict"])
         self.assertEqual(plan[1]["current"], ["2", "other"])

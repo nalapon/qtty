@@ -2,7 +2,7 @@ namespace qtty
 
 priv const PAGILA: str = "postgres://postgres:qtty@127.0.0.1:54329/pagila"
 
-priv fn keys(mut d: Desktop, names: [str]) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+priv fn keys(mut d: Desktop, names: [str]) needs { Database, Login, std.sys.Env, std.sys.Fs } fails { Problem } {
     for name in names { d.handle(.Key(name.clone()))? }
 }
 
@@ -15,7 +15,7 @@ priv fn dispatch_test(mut state: WindowState, move ev: Event, move cmds: ui.Cmds
 }
 
 test "desktop routes keys, pointer and wheel through the Blood scene" {
-    provide { std.sys.Host, PQ } {
+    provide { std.sys.Host, Credentials, crypto.Unaudited, tls.Unaudited, Postgres, LiveLogin } {
         let d = Desktop {}
         defer d.s.close()
         d.handle(.Start(PAGILA))?
@@ -53,7 +53,7 @@ test "desktop routes keys, pointer and wheel through the Blood scene" {
 }
 
 test "table finder, key navigation, filters, jump history and row sheet" {
-    provide { std.sys.Host, PQ } {
+    provide { std.sys.Host, Credentials, crypto.Unaudited, tls.Unaudited, Postgres, LiveLogin } {
         let d = Desktop {}
         defer d.s.close()
         d.handle(.Start(PAGILA))?
@@ -81,17 +81,15 @@ test "table finder, key navigation, filters, jump history and row sheet" {
 }
 
 test "review, atomic save, undo and unsaved close in the desktop" {
-    provide { std.sys.Host, PQ } {
+    provide { std.sys.Host, Credentials, crypto.Unaudited, tls.Unaudited, Postgres, LiveLogin } {
         let d = Desktop {}
         defer d.s.close()
         d.s.open(PAGILA,Profiles {},"")?
-        let db = d.s.db
-        execute(db,"BEGIN READ WRITE")?
-        execute(db,"CREATE TEMP TABLE example (id integer primary key, name text not null)")?
-        execute(db,"INSERT INTO example SELECT g,'fila '||g FROM generate_series(1,5) g")?
-        execute(db,"COMMIT")?
-        let r = run(db,Query { sql: "SELECT 'pg_temp.example'::regclass::oid" })?
-        defer PQ.clear(r)
+        execute("BEGIN READ WRITE")?
+        execute("CREATE TEMP TABLE example (id integer primary key, name text not null)")?
+        execute("INSERT INTO example SELECT g,'fila '||g FROM generate_series(1,5) g")?
+        execute("COMMIT")?
+        let r = run(Query { sql: "SELECT 'pg_temp.example'::regclass::oid" })?
         d.s.tables = [Table { oid: cell(r,0,0), schema: "pg_temp", name: "example", kind: "r", estimate: "5" }]
         d.s.load(Position {},false)?
         keys(mut d,["tab","l","c"])?
@@ -100,6 +98,8 @@ test "review, atomic save, undo and unsaved close in the desktop" {
         d.handle(.Text("nueva"))?
         keys(mut d,["enter","j","j","j","d","d",":","w","enter"])?
         assert d.mode == .Review
+        d.handle(.Key("enter"))?
+        assert d.mode == .Review && d.s.changes.len() == 3
         let f = d.screen()
         let operations: Vec<str> = []
         for line in f.items {
@@ -108,7 +108,12 @@ test "review, atomic save, undo and unsaved close in the desktop" {
             if line.starts_with("INSERT ") { operations.push("insert") }
         }
         assert std.text.join(operations,",") == "delete,update,insert"
-        d.handle(.Key("enter"))?
+        let state = WindowState { frame: f.clone() }
+        let scene = ui.Scene.open<Event>(1024,1440.0,900.0)
+        let shell = ui.Window.headless(.Dark)
+        let _ = scene.step_with(state,mut shell,ui.OutlineText {},draw_test)
+        scene.input_with(mut state,.Key { key: .Enter },draw_test,dispatch_test)
+        for event in move state.events { d.handle(move event)? }
         assert d.note.contains("Guardado: 3")
         let names: Vec<str> = []
         for row in d.s.rows { names.push(row.cells[1].clone() ?? "") }
@@ -125,5 +130,172 @@ test "review, atomic save, undo and unsaved close in the desktop" {
         keys(mut d,["d","d"])?
         keys(mut d,[":","e","!","enter","ctrl-c"])?
         assert d.quit && d.s.changes.is_empty()
+    }
+}
+
+priv layer Offline: Database {
+    fn open(config: pg.Config) -> Vec<Table> fails { Problem } { fail problem("Sin red") }
+    fn disconnect() {}
+    fn request(q: Query, interruptible: bool) -> pg.QueryResult fails { Problem } {
+        fail problem("Consulta inesperada",.Connection)
+    }
+    fn cancel() {}
+}
+
+priv layer NoLogin: Login {
+    fn connect(target: str, list: Profiles, typed: str) -> (Vec<Table>, Profile, bool) fails { Problem } {
+        fail problem("Sin red")
+    }
+}
+
+priv fn grid_session() -> Session {
+    let col = Column { name: "name", ty: "text", nullable: true, default_expr: .None, identity: false, generated: false }
+    let id = Column { name: "id", ty: "integer", nullable: false, default_expr: .None, identity: true, generated: false }
+    let schema = Schema { writable: true, key: [0], columns: [move id,move col] }
+    let s = Session { database: "offline", locked: false, schema: schema.clone() }
+    s.schemas.insert(0,move schema)
+    s.tables.push(Table { oid: "42", schema: "public", name: "example", kind: "r", estimate: "4" })
+    for i in 0..4 {
+        s.rows.push(Row { key: [.Some("$i")], identity: "42:$i", version: "42:1", cells: [.Some("$i"),.None] })
+    }
+    s
+}
+
+@tag("offline")
+test "editing without input preserves null, empty text, Unicode and defaults offline" {
+    provide { Offline, NoLogin, std.sys.Env.Test, std.sys.MemFs } {
+        let d = Desktop { s: grid_session(), tables: false }
+        let unicode = ""
+        for _ in 0..501 { unicode.push("á") }
+        d.s.pos.col = 1
+        d.s.rows[1].cells[1] = .Some("")
+        d.s.rows[2].cells[1] = .Some(move unicode)
+        for i in 0..3 {
+            d.s.pos.row = i
+            keys(mut d,["i","escape","i","enter"])?
+            assert d.s.changes.is_empty() && d.s.undo.is_empty()
+        }
+        keys(mut d,["o","escape","i","escape",":","w","enter","enter"])?
+        assert d.mode == .Review
+        let first = d.screen()
+        assert first.items[0].contains("DEFAULT VALUES")
+        keys(mut d,["escape",":","w","enter"])?
+        d.handle(.Confirm(first.review_id))?
+        assert d.mode == .Review && d.s.review.is_some()
+        keys(mut d,["escape"," ","n"])?
+        assert d.s.changes[0].edits.len() == 1
+        keys(mut d,[" ","d"])?
+        assert d.s.changes[0].edits.is_empty()
+    }
+}
+
+@tag("core")
+test "grouped delete and undo restore the pending index and invalidate review" {
+    verify.property(seed: 42, trials: 80) { mut t =>
+        let s = grid_session()
+        let lo = t.pick(4)
+        let hi = lo+t.pick(4-lo)
+        if (try s.delete_range(lo,hi)).is_err() || (try s.prepare()).is_err() { return false }
+        if s.changes.len() != hi-lo+1 { return false }
+        for i in 0..4 {
+            if s.pending(s.rows[i]).is_some() != (lo <= i && i <= hi) { return false }
+        }
+        (try s.revert()).is_ok() && s.review.is_none() && s.changes.is_empty() && s.pending_index.len() == 0
+    }
+}
+
+@tag("core")
+test "generated edit sequences agree with the pending and review model" (seed: u64, mut t: std.Tape) {
+    provide { Offline } {
+        let s = grid_session()
+        let removed = [false,false,false,false]
+        let history: Vec<u64> = []
+        let reviewed = false
+        for _ in 0..32 {
+            let action = t.pick(8)
+            if action < 4 {
+                s.delete(action)?
+                removed[action] = !removed[action]
+                history.push(action)
+                reviewed = false
+            } else if action == 4 && !history.is_empty() {
+                let i = history.pop()?
+                removed[i] = !removed[i]
+                s.revert()?
+                reviewed = false
+            } else if action == 5 {
+                s.discard()
+                history.clear()
+                removed = [false,false,false,false]
+                reviewed = false
+            } else if action == 6 {
+                reviewed = removed[0] || removed[1] || removed[2] || removed[3]
+                assert (try s.prepare()).is_ok() == reviewed
+            } else {
+                let .Err(e) = try s.save() else { assert false
+                    return }
+                assert e.code == (if reviewed { Code.Connection } else { Code.ReviewRequired })
+                reviewed = false
+            }
+            assert s.review.is_some() == reviewed
+            for i in 0..4 {
+                let index = s.pending(s.rows[i])
+                assert index.is_some() == removed[i]
+                if index is .Some(k) { assert s.changes[k].original.identity == s.rows[i].identity }
+            }
+        }
+    }
+}
+
+@tag("offline")
+test "headless recovers after invalid JSON and handles a final line without newline" {
+    provide { Offline, NoLogin, std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.CaptureControl.feed_text("bad\n{\"op\":\"status\"}")
+        assert agent("") == 0
+        let lines = std.sys.Stdio.CaptureControl.stdout_text()?.trim().lines()
+        assert lines.len() == 2
+        assert lines[0].contains("invalid_request") && lines[1].contains("\"ok\":true")
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn indexed_hits(s: Session) -> u64 {
+    let count: u64 = 0
+    for row in s.rows { if s.pending(row).is_some() { count += 1 } }
+    count
+}
+
+@tag("offline")
+test "pending lookup allocates nothing and survives reordered rows and undo" {
+    let s = grid_session()
+    s.delete(0)?
+    s.delete(3)?
+    s.rows.reverse()
+    assert indexed_hits(s) == 2
+    assert s.pending(s.rows[0]) == .Some(1)
+    s.delete(3)?
+    assert indexed_hits(s) == 1 && s.pending(s.rows[0]) == .Some(0)
+    s.revert()?
+    assert indexed_hits(s) == 2 && s.pending(s.rows[0]) == .Some(1)
+}
+
+@tag("core")
+test "local navigation, null edits and undo preserve the reviewed values" {
+    provide { Offline } {
+        let s = grid_session()
+        s.rows[1].cells[1] = .Some("Málaga")
+        s.find_cell("Málaga",false)?
+        assert s.pos.row == 1 && s.pos.col == 1
+        s.edit(1,1,.Null)?
+        s.prepare()?
+        let .Some(plan) = s.review else { assert false
+            return }
+        assert plan.queries.len() == 1 && plan.queries[0].args[0] == "1"
+        s.edit(1,1,.Text("Málaga"))?
+        assert s.review.is_none() && s.changes.is_empty()
+        s.revert()?
+        assert s.full(1,1)?.is_none()
+        s.revert()?
+        assert s.full(1,1)? == .Some("Málaga")
     }
 }

@@ -47,7 +47,7 @@ pub fn Schema.index(s: Schema, name: str) -> u64 fails { Problem } {
     fail problem("Columna desconocida: $name")
 }
 
-pub fn catalog(db: u64) -> Vec<Table> needs { PQ } fails { Problem } {
+pub fn catalog(mut db: pg.Conn) -> Vec<Table> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Problem } {
     let q = Query { sql: """
         SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltuples::bigint
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -55,17 +55,16 @@ pub fn catalog(db: u64) -> Vec<Table> needs { PQ } fails { Problem } {
           AND n.nspname <> 'information_schema' AND left(n.nspname,3) <> 'pg_'
         ORDER BY n.nspname, c.relname
         """ }
-    let r = run(db, q)?
-    defer PQ.clear(r)
+    let r = query(mut db,q)?
     let out: Vec<Table> = []
-    for i in 0..PQ.rows(r).to_u64() {
+    for i in 0..r.rows.len() {
         out.push(Table { oid: cell(r,i,0), schema: cell(r,i,1), name: cell(r,i,2), kind: cell(r,i,3), estimate: cell(r,i,4) })
     }
     out
 }
 
 // Fetch metadata only for opened relations. Preserve constraint order for composite keys.
-pub fn describe(db: u64, t: Table) -> Schema needs { PQ } fails { Problem } {
+pub fn describe(t: Table) -> Schema needs { Database } fails { Problem } {
     let q = Query { args: [t.oid.clone()], sql: """
         WITH chosen AS (
           SELECT conkey FROM pg_constraint k
@@ -80,11 +79,10 @@ pub fn describe(db: u64, t: Table) -> Schema needs { PQ } fails { Problem } {
         FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
         WHERE a.attrelid=$$1 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum
         """ }
-    let r = run(db, q)?
-    defer PQ.clear(r)
+    let r = run(q)?
     let s = Schema {}
     let order: Map<u64,u64> = Map.new()
-    for i in 0..PQ.rows(r).to_u64() {
+    for i in 0..r.rows.len() {
         s.columns.push(Column {
             name: cell(r,i,0), ty: cell(r,i,1), nullable: cell(r,i,2) == "t", default_expr: nullable(r,i,3)
             identity: cell(r,i,4) == "t", generated: cell(r,i,5) == "t"
@@ -107,10 +105,9 @@ pub fn describe(db: u64, t: Table) -> Schema needs { PQ } fails { Problem } {
           AND (CASE WHEN side.incoming THEN k.confrelid ELSE k.conrelid END)=$$1
         ORDER BY side.incoming,k.oid,pair.seq
         """ }
-    let f = run(db, links)?
-    defer PQ.clear(f)
+    let f = run(links)?
     let last = ""
-    for i in 0..PQ.rows(f).to_u64() {
+    for i in 0..f.rows.len() {
         let id = "${cell(f,i,0)}:${cell(f,i,1)}"
         if last != id {
             s.links.push(Link { incoming: cell(f,i,1) == "t", oid: cell(f,i,2), name: cell(f,i,5) })

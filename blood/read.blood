@@ -15,6 +15,27 @@ pub struct Row {
     pub cells: Vec<Option<str>> = []
     pub version: str = ""
     pub draft: u64 = 0
+    pub identity: str = ""
+    pub truncated: Vec<u64> = []
+}
+
+// Include one sentinel character beyond the public preview, independent of UTF-8 width.
+pub fn preview_sql(name: str) -> str { "left(${ident(name)}::text,1002)" }
+
+pub fn Row.push_preview(mut row: Row, move cell: Option<str>) {
+    if cell is .Some(text) && text.len() > 1001 {
+        let end: u64 = 0
+        for _ in 0..1001 {
+            if end == text.len() { break }
+            end += std.text.decode_char(text,end).len
+        }
+        if end < text.len() {
+            row.truncated.push(row.cells.len())
+            row.cells.push(.Some(text[0..end].clone()))
+            return
+        }
+    }
+    row.cells.push(move cell)
 }
 
 pub struct Scan {
@@ -66,7 +87,7 @@ priv fn search_sql(mut q: Query, s: Schema, text: str) -> str {
     "(${std.text.join(parts," OR ")})"
 }
 
-pub fn fetch(db: u64, t: Table, s: Schema, v: View, scan: Scan) -> Vec<Row> needs { PQ } fails { Problem } {
+pub fn fetch(t: Table, s: Schema, v: View, scan: Scan) -> Vec<Row> needs { Database } fails { Problem } {
     let q = Query {}
     let fields: Vec<str> = []
     let terms = key_names(s)
@@ -80,7 +101,7 @@ pub fn fetch(db: u64, t: Table, s: Schema, v: View, scan: Scan) -> Vec<Row> need
     let count = if keyed { terms.len() } else { 0 }
     for i in 0..count { fields.push("${terms[i]}::text") }
     if s.writable { fields.push("tableoid::text || ':' || xmin::text") }
-    for c in s.columns { fields.push("left(${ident(c.name)}::text,1001)") }
+    for c in s.columns { fields.push(preview_sql(c.name)) }
     let sql = "SELECT ${std.text.join(fields,",")} FROM ${t.relation()}"
     let clauses: Vec<str> = []
     let asc = v.desc == scan.backwards
@@ -97,16 +118,20 @@ pub fn fetch(db: u64, t: Table, s: Schema, v: View, scan: Scan) -> Vec<Row> need
     sql.push(" LIMIT ${scan.limit}")
     if !keyed && scan.offset > 0 { sql.push(" OFFSET ${scan.offset}") }
     q.sql = move sql
-    let r = read_query(db,q,v.filter != "")?
-    defer PQ.clear(r)
+    let r = read_query(q,v.filter != "")?
     let start = if s.writable { count + 1 } else { count }
-    if PQ.cols(r).to_u64() != start + s.columns.len() { fail problem("Resultado inesperado") }
+    if r.fields.len() != start + s.columns.len() { fail problem("Resultado inesperado") }
     let rows: Vec<Row> = []
-    for i in 0..PQ.rows(r).to_u64() {
+    for i in 0..r.rows.len() {
         let row = Row {}
         for j in 0..count { row.key.push(nullable(r,i,j)) }
-        if s.writable { row.version = cell(r,i,count) }
-        for j in 0..s.columns.len() { row.cells.push(nullable(r,i,start+j)) }
+        if s.writable {
+            row.version = cell(r,i,count)
+            // Exclude the optional sort prefix. JSON preserves composite key boundaries.
+            let key = row.key.slice(count-s.key.len(),count)
+            row.identity = "${t.oid}:${std.json.encode(key)}"
+        }
+        for j in 0..s.columns.len() { row.push_preview(nullable(r,i,start+j)) }
         rows.push(move row)
     }
     if scan.backwards { rows.reverse() }

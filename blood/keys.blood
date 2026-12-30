@@ -6,6 +6,8 @@ pub enum Mode { Normal, Edit, Find, Search, Command, Password, Unlock, Help, She
 pub enum Event {
     Start(str)
     Key(str)
+    Confirm(u64)
+    Notice(str)
     Text(str)
     Paste(str)
     Pick(u64)
@@ -27,6 +29,8 @@ pub struct Desktop {
     pub mode: Mode = .Normal
     pub prefix: str = ""
     pub input: str = ""
+    pub review_id: u64 = 0
+    pub initial_text: Option<str> = .None
     pub caret: u64 = 0
     pub selected: u64 = 0
     pub sidebar: bool = true
@@ -48,6 +52,8 @@ pub fn shift(pos: u64, delta: i64, size: u64) -> u64 {
 }
 
 pub fn Desktop.enter(mut d: Desktop, mode: Mode, text: str = "") {
+    if d.mode == .Edit { d.initial_text = .None }
+    if d.mode == .Review { d.s.review = .None }
     d.mode = mode
     d.input = text.clone()
     d.caret = text.len()
@@ -55,10 +61,10 @@ pub fn Desktop.enter(mut d: Desktop, mode: Mode, text: str = "") {
     d.prefix = ""
 }
 
-priv fn Desktop.login(mut d: Desktop, password: str) needs { PQ, std.sys.Env, std.sys.Process } fails { Problem } {
-    d.s.open(d.target,d.list,password) catch { Problem { message } => {
-        if message.contains("password") || message.contains("contraseña") { d.enter(.Password) }
-        fail problem(message)
+priv fn Desktop.login(mut d: Desktop, password: str) needs { Database, Login } fails { Problem } {
+    d.s.open(d.target,d.list,password) catch { e => {
+        if e.code == .PasswordRequired { d.enter(.Password) }
+        fail e
     } }
     d.target = ""
     if d.s.keychain_error { d.note = "Conectado. No se pudo guardar la contraseña en el llavero" }
@@ -69,7 +75,7 @@ priv fn Desktop.login(mut d: Desktop, password: str) needs { PQ, std.sys.Env, st
     if !d.s.tables.is_empty() { d.s.load(Position {},false)? }
 }
 
-priv fn Desktop.command(mut d: Desktop, line: str) needs { PQ, std.sys.Env, std.sys.Fs } fails { Problem } {
+priv fn Desktop.command(mut d: Desktop, line: str) needs { Database, std.sys.Env, std.sys.Fs } fails { Problem } {
     let parts = std.text.split_once(line.trim()," ") ?? std.text.Pair { before: line.trim(), after: "" }
     let arg = parts.after.trim()
     match parts.before {
@@ -84,8 +90,8 @@ priv fn Desktop.command(mut d: Desktop, line: str) needs { PQ, std.sys.Env, std.
             } else { d.quit = true }
         }
         "w" => {
-            let _ = d.s.plan()?
-            d.s.reviewed = true
+            d.s.prepare()?
+            d.review_id += 1
             d.enter(.Review)
         }
         "e!" => { d.s.discard()
@@ -130,9 +136,9 @@ pub fn Desktop.typing(d: Desktop) -> bool {
 pub fn Desktop.matches(d: Desktop) -> Vec<u64> {
     let needle = std.text.lower(d.input).replace(" ","")
     let scores: Vec<(i64,u64)> = []
-    for i in 0..d.s.tables.len() {
-        let t = d.s.tables[i]
-        let label = std.text.lower(t.label())
+    for i in 0..d.s.finder.len() {
+        let t = d.s.finder[i]
+        let label = t.label
         let at: u64 = 0
         let score: i64 = 0
         let valid = for ch in needle.chars() {
@@ -145,7 +151,7 @@ pub fn Desktop.matches(d: Desktop) -> Vec<u64> {
             at = j+std.text.from_scalar(ch).len()
         } else { true }
         if valid {
-            if std.text.lower(t.name) == needle { score += 1000 }
+            if t.name == needle { score += 1000 }
             scores.push((label.len().to_i64()-score*100,i))
         }
     }
@@ -155,16 +161,17 @@ pub fn Desktop.matches(d: Desktop) -> Vec<u64> {
     out
 }
 
-priv fn Desktop.submit(mut d: Desktop) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+priv fn Desktop.submit(mut d: Desktop) needs { Database, Login, std.sys.Env, std.sys.Fs } fails { Problem } {
     let mode = d.mode
     let index = d.selected
+    let untouched = mode == .Edit && d.initial_text is .Some(original) && original == d.input
     let found = if mode == .Find { d.matches() } else { Vec.new<u64>() }
     let input = std.mem.replace(mut d.input,"")
     d.enter(.Normal)
     match mode {
         .Password => d.login(input)?
         .Unlock => d.s.unlock(input)?
-        .Edit => d.s.edit(d.s.pos.row,d.s.pos.col,.Some(input.clone()),false)?
+        .Edit => { if !untouched { d.s.edit(d.s.pos.row,d.s.pos.col,.Text(move input))? } }
         .Search => d.s.find_cell(input,false)?
         .Command => d.command(input)?
         .Find => {
@@ -182,16 +189,11 @@ priv fn Desktop.submit(mut d: Desktop) needs { PQ, std.sys.Env, std.sys.Process,
                 }
             }
         }
-        .Review => {
-            let n = d.s.save()?
-            d.note = "Guardado: $n cambios"
-            d.s.refresh() catch { Problem { message } => d.note.push(". Error al actualizar: $message") }
-        }
         _ => ()
     }
 }
 
-priv fn Desktop.move_rows(mut d: Desktop, delta: i64) needs { PQ } fails { Problem } {
+priv fn Desktop.move_rows(mut d: Desktop, delta: i64) needs { Database } fails { Problem } {
     let dest = d.s.pos.row.to_i64() + delta
     if dest < 0 || dest >= d.s.rows.len().to_i64() {
         if d.mode == .Visual {
@@ -199,12 +201,12 @@ priv fn Desktop.move_rows(mut d: Desktop, delta: i64) needs { PQ } fails { Probl
             return
         }
         let beyond = if dest < 0 { dest+1 } else { dest-d.s.rows.len().to_i64() }
-        d.s.page(if delta < 0 { .Previous } else { .Next }) catch { Problem { message } => {
-            if message == "No hay más filas" || message == "Primera fila" {
+        d.s.page(if delta < 0 { .Previous } else { .Next }) catch { e => {
+            if e.code == .EndOfPage {
                 d.s.pos.row = shift(d.s.pos.row,delta,d.s.rows.len())
                 return
             }
-            fail problem(message)
+            fail e
         } }
         if delta > 0 {
             while d.s.pos.row < d.s.rows.len() && d.s.rows[d.s.pos.row].draft > 0 { d.s.pos.row += 1 }
@@ -213,11 +215,11 @@ priv fn Desktop.move_rows(mut d: Desktop, delta: i64) needs { PQ } fails { Probl
     } else { d.s.pos.row = dest.to_u64() }
 }
 
-priv fn Desktop.open_table(mut d: Desktop, i: u64) needs { PQ } fails { Problem } {
+priv fn Desktop.open_table(mut d: Desktop, i: u64) needs { Database } fails { Problem } {
     d.s.load(Position { table: i },true)?
 }
 
-priv fn Desktop.begin_edit(mut d: Desktop, clear: bool) needs { PQ } fails { Problem } {
+priv fn Desktop.begin_edit(mut d: Desktop, clear: bool) needs { Database } fails { Problem } {
     d.s.writable()?
     if d.s.pos.row >= d.s.rows.len() || d.s.pos.col >= d.s.schema.columns.len() { fail problem("Sin celda") }
     let col = d.s.schema.columns[d.s.pos.col]
@@ -227,6 +229,7 @@ priv fn Desktop.begin_edit(mut d: Desktop, clear: bool) needs { PQ } fails { Pro
     }
     let value = if clear { "" } else { d.s.full(d.s.pos.row,d.s.pos.col)? ?? "" }
     d.enter(.Edit,value)
+    if !clear { d.initial_text = .Some(move value) }
 }
 
 priv fn Desktop.type_text(mut d: Desktop, text: str) {
@@ -238,7 +241,7 @@ priv fn Desktop.type_text(mut d: Desktop, text: str) {
     d.selected = 0
 }
 
-priv fn Desktop.key(mut d: Desktop, key: str) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+priv fn Desktop.key(mut d: Desktop, key: str) needs { Database, Login, std.sys.Env, std.sys.Fs } fails { Problem } {
     d.note = ""
     if key == "ctrl-c" { d.command("q")?
         return }
@@ -274,7 +277,7 @@ priv fn Desktop.key(mut d: Desktop, key: str) needs { PQ, std.sys.Env, std.sys.P
         }
         return
     }
-    if d.s.db == 0 {
+    if d.s.database == "" {
         match key {
             "j" | "down" => d.selected = shift(d.selected,1,d.list.connections.len())
             "k" | "up" => d.selected = last(d.selected)
@@ -294,7 +297,7 @@ priv fn Desktop.key(mut d: Desktop, key: str) needs { PQ, std.sys.Env, std.sys.P
             "q" | "?" => d.enter(.Normal)
             "j" | "down" => d.selected += 1
             "k" | "up" => d.selected = last(d.selected)
-            "enter" => d.submit()?
+            "enter" => { if d.mode != .Review { d.submit()? } }
             _ => ()
         }
         return
@@ -332,7 +335,7 @@ priv fn Desktop.key(mut d: Desktop, key: str) needs { PQ, std.sys.Env, std.sys.P
             "  " => d.enter(.Find)
             " e" => { d.sidebar = !d.sidebar
                 d.tables = false }
-            " n" | " d" => d.s.edit(d.s.pos.row,d.s.pos.col,.None,cmd == " d")?
+            " n" | " d" => d.s.edit(d.s.pos.row,d.s.pos.col,if cmd == " d" { .Default } else { .Null })?
             " ?" => d.enter(.Help)
             "gg" => d.s.page(.First)?
             "gt" | "gT" => d.open_table(shift(d.s.pos.table,if cmd == "gt" { 1 } else { -1 },d.s.tables.len()))?
@@ -395,7 +398,7 @@ priv fn Desktop.key(mut d: Desktop, key: str) needs { PQ, std.sys.Env, std.sys.P
         "n" | "N" => d.s.find_cell(d.s.needle.clone(),key == "N")?
         "i" | "c" | "enter" => d.begin_edit(key == "c")?
         "o" => { d.s.add()?
-            d.begin_edit(true)? }
+            d.begin_edit(false)? }
         "u" => d.s.revert()?
         "V" => { d.enter(.Visual)
             d.selected = d.s.pos.row }
@@ -413,7 +416,7 @@ priv fn Desktop.key(mut d: Desktop, key: str) needs { PQ, std.sys.Env, std.sys.P
     }
 }
 
-pub fn Desktop.handle(mut d: Desktop, move ev: Event) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+pub fn Desktop.handle(mut d: Desktop, move ev: Event) needs { Database, Login, std.sys.Env, std.sys.Fs } fails { Problem } {
     match move ev {
         .Start(target) => {
             d.theme = load_theme()
@@ -421,6 +424,16 @@ pub fn Desktop.handle(mut d: Desktop, move ev: Event) needs { PQ, std.sys.Env, s
             if target != "" { d.target = move target
                 d.login("")? }
         }
+        // Only a frontend displaying this review can generate its confirmation.
+        .Confirm(id) => {
+            if d.mode != .Review || id != d.review_id { return }
+            let saved = try d.s.save()
+            d.enter(.Normal)
+            let n = saved?
+            d.note = if n == 1 { "Guardado: 1 cambio" } else { "Guardado: $n cambios" }
+            d.s.refresh() catch { Problem { message, .. } => d.note.push(". Error al actualizar: $message") }
+        }
+        .Notice(text) => d.note = move text
         .Key(k) => d.key(k)?
         .Text(text) => { if d.typing() { d.type_text(text) } else { d.key(text)? } }
         .Paste(text) => {
@@ -439,7 +452,7 @@ pub fn Desktop.handle(mut d: Desktop, move ev: Event) needs { PQ, std.sys.Env, s
             }
         }
         .Pick(i) => {
-            if d.s.db == 0 || d.mode == .Find || d.mode == .References {
+            if d.s.database == "" || d.mode == .Find || d.mode == .References {
                 d.selected = i
                 d.key("enter")?
             } else if d.mode != .Normal { d.key("escape")? }
@@ -460,7 +473,7 @@ pub fn Desktop.handle(mut d: Desktop, move ev: Event) needs { PQ, std.sys.Env, s
             d.height = std.num.max(8,rows)-5
         }
         .Wheel { rows,cols } => {
-            if d.mode == .Normal && d.s.db != 0 {
+            if d.mode == .Normal && d.s.database != "" {
                 d.prefix = ""
                 if rows != 0 {
                     d.move_rows(rows)?

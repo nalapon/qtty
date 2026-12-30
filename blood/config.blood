@@ -66,26 +66,71 @@ priv fn local(host: str) -> bool {
     host == "localhost" || host == "127.0.0.1" || host == "::1" || host.starts_with("/")
 }
 
-priv fn option(opts: u64, key: std.ffi.CStr) -> Option<str> needs { PQ } {
-    if PQ.option(opts, key) is .Some(s) { return .Some(s.to_str() ?? "") }
-    .None
-}
-
 pub fn is_url(s: str) -> bool { s.starts_with("postgres://") || s.starts_with("postgresql://") }
 
-priv fn parse_url(url: str) -> (Profile, str) needs { PQ, std.mem.Arena } fails { Problem } {
-    let opts = PQ.parse(cstr(url)?)
-    if opts == 0 { fail problem("URL de PostgreSQL inválida") }
-    defer PQ.free_options(opts)
-    let host = option(opts, c"host") ?? "localhost"
-    let database = option(opts, c"dbname") ?? "postgres"
-    let port = std.num.parse_u64(option(opts, c"port") ?? "5432") ?? 0
+priv fn parse_url(url: str) -> (Profile, str) fails { Problem } {
+    let parts = std.url.parse_view(url) catch { std.Malformed { .. } => fail problem("URL de PostgreSQL inválida") }
+    let normalized = url.clone()
+    if parts.userinfo == "" {
+        let start = parts.scheme.len()+3
+        normalized = "${url[0..start]}postgres@${url[start..]}"
+    }
+    let cfg = pg.Config.from_url(normalized) catch { e => fail diagnostic(e) }
+    let host = cfg.host
+    let database = if parts.path == "" || parts.path == "/" { "postgres" } else { cfg.database.clone() }
+    let port = cfg.port.to_u64()
+    let ssl: Option<str> = match cfg.sslmode {
+        .Require => .Some("require"), .VerifyFull => .Some("verify-full"), .Disable => .Some("disable"), .Prefer => .None
+    }
     let profile = Profile {
         id: "url:$host:$port/$database", name: "$host/$database", host: host.clone(), database: database.clone()
-        user: option(opts, c"user") ?? "postgres", port: .Some(port), sslmode: option(opts, c"sslmode")
-        env: if local(host) { "local" } else { "prod" }, options: option(opts, c"options")
+        user: cfg.user.clone(), port: .Some(port), sslmode: move ssl
+        env: if local(host) { "local" } else { "prod" }, options: .Some(cfg.options.clone())
     }
-    (move profile, option(opts, c"password") ?? "")
+    (move profile, cfg.password.clone())
+}
+
+priv fn pgpass_line(line: str, p: Profile) -> Option<str> {
+    if line == "" || line.starts_with("#") { return .None }
+    let fields: Vec<str> = []
+    let field = ""
+    let escaped = false
+    for ch in line.chars() {
+        if escaped { field.push(std.text.from_scalar(ch))
+            escaped = false }
+        else if ch == 92 { escaped = true }
+        else if ch == 58 && fields.len() < 4 { fields.push(move field)
+            field = "" }
+        else { field.push(std.text.from_scalar(ch)) }
+    }
+    if fields.len() != 4 || escaped { return .None }
+    let port = p.port ?? 5432
+    let expected = [p.host.clone(),"$port",p.database.clone(),p.user.clone()]
+    for i in 0..4 {
+        if fields[i] != "*" && fields[i] != expected[i] { return .None }
+    }
+    .Some(move field)
+}
+
+priv fn fallback_password(p: Profile) -> str needs { Credentials, std.sys.Env, std.sys.Fs, std.mem.Arena } fails { Problem } {
+    let env = std.sys.Env.var("PGPASSWORD") ?? ""
+    if env != "" { return env }
+    let path = std.sys.Env.var("PGPASSFILE") ?? ""
+    if path == "" {
+        if std.os.target() == .Windows {
+            let .Some(dir) = std.sys.Env.var("APPDATA") else { return "" }
+            path = "$dir/postgresql/pgpass.conf"
+        } else {
+            let .Some(home) = std.sys.Env.var("HOME") else { return "" }
+            path = "$home/.pgpass"
+        }
+    }
+    if Credentials.private_file(cstr(path)?) == 0 { return "" }
+    let data = std.sys.Fs.read_text(path) ?? ""
+    for line in data.lines() {
+        if pgpass_line(line,p) is .Some(password) { return password }
+    }
+    ""
 }
 
 priv fn token(p: Profile, aws: Aws) -> str needs { std.sys.Process } fails { Problem } {
@@ -105,49 +150,50 @@ priv fn token(p: Profile, aws: Aws) -> str needs { std.sys.Process } fails { Pro
     fail problem("Comprueba la sesión con aws sso login --profile ${aws.profile}")
 }
 
-priv fn quoted(value: str) -> str {
-    let safe = value.replace("\\", "\\\\").replace("'", "\\'")
-    "'$safe'"
+pub service Login {
+    fn connect(target: str, list: Profiles, typed: str) -> (Vec<Table>, Profile, bool) fails { Problem }
 }
 
-pub fn connect(target: str, list: Profiles, typed: str) -> (u64, Profile, bool) needs { PQ, std.sys.Process, std.sys.Env } fails { Problem } {
-    provide { std.mem.Arena } {
-        let saved = !is_url(target)
-        let (p, password) = if saved {
-            let found: Option<Profile> = .None
-            for entry in list.connections {
-                if entry.id == target || entry.name == target { found = .Some(entry.clone()) }
+pub layer LiveLogin: Login needs { Database, Credentials, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn connect(target: str, list: Profiles, typed: str) -> (Vec<Table>, Profile, bool) fails { Problem } {
+        provide { std.mem.Arena } {
+            let saved = !is_url(target)
+            let (p, password) = if saved {
+                let found: Option<Profile> = .None
+                for entry in list.connections {
+                    if entry.id == target || entry.name == target { found = .Some(entry.clone()) }
+                }
+                let .Some(profile) = found else { fail problem("Conexión desconocida") }
+                (move profile, "")
+            } else { parse_url(target)? }
+            let port = p.port ?? 5432
+            if port == 0 || port > 65535 { fail problem("Puerto inválido") }
+            let ssl = p.sslmode ?? (if local(p.host) { "disable" } else { "require" })
+            if ssl != "require" && ssl != "verify-full" && ssl != "disable" { fail problem("sslmode inválido") }
+            let options = p.options ?? ""
+            let extra = "$options -c default_transaction_read_only=on -c client_encoding=UTF8"
+            let keychain = saved && std.sys.Env.var("QTTY_NO_KEYCHAIN").is_none()
+            if p.aws is .Some(aws) {
+                password = token(p, aws)?
+            } else if typed != "" {
+                password = typed.clone()
+            } else if keychain {
+                if Credentials.secret(cstr(p.id)?) is .Some(secret) {
+                    password = secret.to_str() ?? ""
+                    Credentials.forget(secret)
+                }
             }
-            let .Some(profile) = found else { fail problem("Conexión desconocida") }
-            (move profile, "")
-        } else { parse_url(target)? }
-        let port = p.port ?? 5432
-        if port == 0 || port > 65535 { fail problem("Puerto inválido") }
-        let ssl = p.sslmode ?? (if local(p.host) { "disable" } else { "require" })
-        if ssl != "require" && ssl != "verify-full" && ssl != "disable" { fail problem("sslmode inválido") }
-        let options = p.options ?? ""
-        let extra = "$options -c default_transaction_read_only=on -c client_encoding=UTF8"
-        let info = "application_name=qtty connect_timeout=10 host=${quoted(p.host)} port=$port user=${quoted(p.user)} dbname=${quoted(p.database)} sslmode=$ssl options=${quoted(extra)}"
-        let keychain = saved && std.sys.Env.var("QTTY_NO_KEYCHAIN").is_none()
-        if p.aws is .Some(aws) {
-            password = token(p, aws)?
-        } else if typed != "" {
-            password = typed.clone()
-        } else if keychain {
-            if PQ.secret(cstr(p.id)?) is .Some(secret) {
-                password = secret.to_str() ?? ""
-                PQ.forget(secret)
+            if password == "" { password = fallback_password(p)? }
+            let cfg = pg.Config {
+                host: p.host.clone(), port: port.to_u16(), user: p.user.clone(), database: p.database.clone()
+                application_name: "qtty", options: move extra, password: move password
+                sslmode: if ssl == "disable" { .Disable } else if ssl == "require" { .Require } else { .VerifyFull }
             }
+            let id = cstr(p.id)?
+            let supplied = cstr(typed)?
+            let tables = Database.open(cfg)?
+            let failed = keychain && typed != "" && p.aws.is_none() && Credentials.remember(id,supplied) != 0
+            (move tables, move p, failed)
         }
-        if password != "" { info.push(" password=${quoted(password)}") }
-        let db = PQ.open(cstr(info)?)
-        if db == 0 { fail problem("Sin memoria para conectar") }
-        if PQ.status(db) != 0 {
-            let msg = PQ.error(db).to_str() ?? "Error de conexión"
-            PQ.finish(db)
-            fail problem(msg.trim())
-        }
-        let failed = keychain && typed != "" && p.aws.is_none() && PQ.remember(cstr(p.id)?,cstr(typed)?) != 0
-        (db, move p, failed)
     }
 }

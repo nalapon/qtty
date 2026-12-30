@@ -1,30 +1,44 @@
 namespace qtty
 
-pub shareable extern service PQ {
-    fn open(info: std.ffi.CStr) -> u64 = "PQconnectdb"
-    fn status(db: u64) -> i32 = "PQstatus"
-    fn error(db: u64) -> std.ffi.CStr = "PQerrorMessage"
-    fn finish(db: u64) = "PQfinish"
-    fn parse(url: std.ffi.CStr) -> u64 = "qtty_url"
-    fn option(opts: u64, name: std.ffi.CStr) -> Option<std.ffi.CStr> = "qtty_option"
-    fn free_options(opts: u64) = "PQconninfoFree"
-    fn exec(db: u64, sql: std.ffi.CStr, params: [u8], count: i32) -> u64 = "qtty_exec"
-    fn result_status(res: u64) -> i32 = "PQresultStatus"
-    fn rows(res: u64) -> i32 = "PQntuples"
-    fn cols(res: u64) -> i32 = "PQnfields"
-    fn null_at(res: u64, row: i32, col: i32) -> i32 = "PQgetisnull"
-    fn value(res: u64, row: i32, col: i32) -> std.ffi.CStr = "PQgetvalue"
-    fn clear(res: u64) = "PQclear"
-    fn start(db: u64) = "qtty_read_start"
-    fn end_read() = "qtty_read_end"
-    fn cancel() = "qtty_cancel"
+pub shareable extern service Credentials {
+    fn private_file(path: std.ffi.CStr) -> i32 = "qtty_private_file"
     fn secret(id: std.ffi.CStr) -> Option<std.ffi.CStr> = "qtty_secret"
     fn forget(data: std.ffi.CStr) = "qtty_forget"
     fn remember(id: std.ffi.CStr, password: std.ffi.CStr) -> i32 = "qtty_remember"
 }
 
-pub struct Problem { pub message: str }
-pub fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+@derive(Copy, Eq)
+pub enum Code { InvalidRequest, PasswordRequired, Connection, Tls, Sql, Cancelled, ReadOnly, InvalidValue, EndOfPage, NoMatch, ReviewRequired, Conflict }
+
+// These wire names are part of the JSON Lines protocol.
+pub fn Code.wire(c: Code) -> str {
+    match c {
+        .InvalidRequest => "invalid_request", .PasswordRequired => "password_required"
+        .Connection => "connection", .Tls => "tls", .Sql => "sql", .Cancelled => "cancelled"
+        .ReadOnly => "read_only", .InvalidValue => "invalid_value", .EndOfPage => "end_of_page"
+        .NoMatch => "no_match", .ReviewRequired => "review_required", .Conflict => "conflict"
+    }
+}
+
+pub struct Problem { pub message: str, pub code: Code = .InvalidRequest, pub sqlstate: str = "" }
+pub fn problem(message: str, code: Code = .InvalidRequest) -> Problem { Problem { message: message.clone(), code } }
+
+pub fn diagnostic(e: pg.Error) -> Problem {
+    match e {
+        .Server(s) => {
+            let code: Code = match s.code {
+                "28P01" => .PasswordRequired
+                "57014" => .Cancelled
+                "25006" => .ReadOnly
+                _ => .Sql
+            }
+            Problem { message: s.message.clone(), code, sqlstate: s.code.clone() }
+        }
+        .Tls(msg) => problem(msg,.Tls)
+        .Closed => problem("Conexión cerrada",.Connection)
+        .Config(msg) | .Protocol(msg) | .Auth(msg) | .Io(msg) | .Codec(msg) | .Unsupported(msg) => problem(msg,.Connection)
+    }
+}
 
 pub fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Problem } {
     std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail problem("NUL no permitido") }
@@ -48,40 +62,114 @@ pub fn ident(name: str) -> str {
     "\"$escaped\""
 }
 
-pub fn run(db: u64, q: Query) -> u64 needs { PQ } fails { Problem } {
-    let params = std.bytes.Bytes.new()
+pub shareable service Database {
+    fn open(config: pg.Config) -> Vec<Table> fails { Problem }
+    fn disconnect()
+    fn request(q: Query, interruptible: bool) -> pg.QueryResult fails { Problem }
+    fn cancel() fails { Problem }
+}
+
+pub fn query(mut db: pg.Conn, q: Query) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Problem } {
+    let params = Vec.with_capacity<pg.Param>(q.args.len())
     for a in q.args {
-        if a.contains("\0") { fail problem("NUL no permitido") }
-        params.push_str(a)
-        params.push_byte(0)
+        if a.contains("\0") { fail problem("NUL no permitido",.InvalidValue) }
+        params.push(pg.Param.text(a))
     }
-    let res = provide { std.mem.Arena } { PQ.exec(db, cstr(q.sql)?, params, q.args.len().to_i32()) }
-    if res != 0 {
-        let status = PQ.result_status(res)
-        if status == 1 || status == 2 { return res }
-        PQ.clear(res)
+    db.query(q.sql,params,0,.None) catch { e => fail diagnostic(e) }
+}
+
+priv struct Reader {
+    config: Option<pg.Config> = .None
+    pid: u32 = 0
+    started: str = ""
+    active: bool = false
+}
+
+priv fn finish(move conn: Option<pg.Conn>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if move conn is .Some(db) { pg.Conn.close(move db) }
+}
+
+priv fn release_db(move slot: std.sync.Mutex<Option<pg.Conn>>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    finish(std.sync.Mutex.into_inner(move slot))
+}
+
+priv fn release_reader(move reader: std.sync.Mutex<Reader>) {
+    let _ = std.sync.Mutex.into_inner(move reader)
+}
+
+// pg keeps the wire cancellation key private. Match both PID and start time
+// on a second authenticated connection. The lock prevents a race with SAVE.
+priv fn interrupt(r: Reader) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { Problem } {
+    if !r.active { return }
+    let .Some(cfg) = r.config else { return }
+    let control = pg.connect(cfg) catch { e => fail diagnostic(e) }
+    defer pg.Conn.close(move control)
+    let result = query(mut control,Query {
+        sql: "SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity WHERE pid=$$1 AND backend_start=$$2::timestamptz AND state='active' AND usename=session_user"
+        args: ["${r.pid}",r.started.clone()]
+    })?
+    if !result.rows.is_empty() && cell(result,0,0) != "t" { fail problem("PostgreSQL no ha cancelado la consulta",.Sql) }
+}
+
+pub layer Postgres: Database needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } {
+    let slot: std.sync.Mutex<Option<pg.Conn>> = std.sync.Mutex.new<Option<pg.Conn>>(.None)
+    defer release_db(move slot)
+    let reader: std.sync.Mutex<Reader> = std.sync.Mutex.new(Reader {})
+    defer release_reader(move reader)
+
+    fn open(config: pg.Config) -> Vec<Table> fails { Problem } {
+        slot.with { mut conn => try {
+            let db = pg.connect(config) catch { e => fail diagnostic(e) }
+            errdefer pg.Conn.close(move db)
+            let tables = catalog(mut db)?
+            let info = query(mut db,Query { sql: "SELECT backend_start FROM pg_catalog.pg_stat_activity WHERE pid=pg_catalog.pg_backend_pid()" })?
+            let pid = db.backend_pid()
+            if info.rows.len() != 1 { fail problem("No se pudo identificar la sesión",.Connection) }
+            reader.with { mut r =>
+                let cfg = config.clone()
+                cfg.connect_timeout_ms = 2000
+                cfg.options.push(" -c statement_timeout=2000")
+                r = Reader { config: .Some(move cfg), pid, started: cell(info,0,0) }
+            }
+            finish(std.mem.replace(mut conn,.Some(move db)))
+            tables
+        } }?
     }
-    fail problem((PQ.error(db).to_str() ?? "PostgreSQL").trim())
+    fn disconnect() {
+        slot.with { mut conn =>
+            reader.with { mut r => r = Reader {} }
+            finish(std.mem.replace(mut conn,.None))
+        }
+    }
+    fn request(q: Query, interruptible: bool) -> pg.QueryResult fails { Problem } {
+        slot.with { mut conn => try {
+            let .Some(db) = std.mem.replace(mut conn,.None) else { fail problem("Sin conexión",.Connection) }
+            defer { finish(std.mem.replace(mut conn,.Some(move db))) }
+            if interruptible { reader.with { mut r => r.active = true } }
+            defer { if interruptible { reader.with { mut r => r.active = false } } }
+            query(mut db,q)?
+        } }?
+    }
+    fn cancel() fails { Problem } { reader.with { mut r => try interrupt(r) }? }
 }
 
-pub fn execute(db: u64, sql: str) needs { PQ } fails { Problem } {
-    PQ.clear(run(db, Query { sql: sql.clone() })?)
+pub fn run(q: Query) -> pg.QueryResult needs { Database } fails { Problem } { Database.request(q,false)? }
+
+pub fn execute(sql: str) needs { Database } fails { Problem } {
+    let _ = run(Query { sql: sql.clone() })?
 }
 
-// Filters can call functions such as set_config. Roll back their effects on the connection.
-pub fn read_query(db: u64, q: Query, isolated: bool) -> u64 needs { PQ } fails { Problem } {
-    PQ.start(db)
-    defer PQ.end_read()
-    if !isolated { return run(db,q)? }
-    execute(db,"BEGIN READ ONLY")?
-    defer { execute(db,"ROLLBACK") ?? () }
-    run(db,q)?
+// Filters can change session settings. Roll them back even on cancellation.
+pub fn read_query(q: Query, isolated: bool) -> pg.QueryResult needs { Database } fails { Problem } {
+    if !isolated { return Database.request(q,true)? }
+    execute("BEGIN READ ONLY")?
+    defer { execute("ROLLBACK") ?? () }
+    Database.request(q,true)?
 }
 
-pub fn cell(res: u64, i: u64, j: u64) -> str needs { PQ } {
-    PQ.value(res, i.to_i32(), j.to_i32()).to_str() ?? "�"
-}
+pub fn cell(res: pg.QueryResult, i: u64, j: u64) -> str { nullable(res,i,j) ?? "" }
 
-pub fn nullable(res: u64, i: u64, j: u64) -> Option<str> needs { PQ } {
-    if PQ.null_at(res, i.to_i32(), j.to_i32()) != 0 { .None } else { .Some(cell(res, i, j)) }
+pub fn nullable(res: pg.QueryResult, i: u64, j: u64) -> Option<str> {
+    if res.rows[i][j] is .Some(data) { return .Some(std.text.from_utf8(data) ?? "�") }
+    .None
 }
