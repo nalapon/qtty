@@ -1,0 +1,261 @@
+namespace qtty
+
+pub struct Position {
+    pub table: u64 = 0
+    pub view: View = View {}
+    pub scan: Scan = Scan {}
+    pub row: u64 = 0
+    pub col: u64 = 0
+}
+
+pub struct Session {
+    pub db: u64 = 0
+    pub name: str = ""
+    pub database: str = ""
+    pub env: str = ""
+    pub locked: bool = true
+    pub tables: Vec<Table> = []
+    pub schemas: Map<u64,Schema> = Map.new()
+    pub schema: Schema = Schema {}
+    pub pos: Position = Position {}
+    pub rows: Vec<Row> = []
+    pub back: Vec<Position> = []
+    pub forward: Vec<Position> = []
+    pub needle: str = ""
+    pub changes: Vec<Change> = []
+    pub undo: Vec<Undo> = []
+    pub serial: u64 = 0
+    pub reviewed: bool = false
+    pub keychain_error: bool = false
+}
+
+pub fn Session.close(mut s: Session) needs { PQ } {
+    if s.db != 0 { PQ.finish(s.db) }
+    s = Session {}
+}
+
+pub fn Session.open(mut s: Session, target: str, list: Profiles, password: str) needs { PQ, std.sys.Env, std.sys.Process } fails { Problem } {
+    if !s.changes.is_empty() { fail problem("Cambios sin guardar") }
+    let (db,p,keychain_error) = connect(target,list,password)?
+    errdefer PQ.finish(db)
+    let tables = catalog(db)?
+    s.close()
+    s.db = db
+    s.keychain_error = keychain_error
+    s.database = p.database.clone()
+    s.name = p.name.clone()
+    s.env = p.env.clone()
+    s.locked = p.env == "prod"
+    s.tables = move tables
+}
+
+pub fn Session.require_table(s: Session) fails { Problem } {
+    if s.db == 0 || !s.schemas.contains(s.pos.table) { fail problem("Abre una tabla") }
+}
+
+pub fn Session.lookup(s: Session, name: str) -> u64 fails { Problem } {
+    let found: Option<u64> = .None
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        if t.label() == name { return i }
+        if t.name == name {
+            if found.is_some() { fail problem("Indica el esquema de $name") }
+            found = .Some(i)
+        }
+    }
+    let .Some(ix) = found else { fail problem("Tabla desconocida: $name") }
+    ix
+}
+
+pub fn last(n: u64) -> u64 { if n > 0 { n - 1 } else { 0 } }
+
+pub fn Session.pin(mut s: Session) {
+    for c in s.changes {
+        if c.table == s.pos.table && c.original.draft > 0 {
+            s.rows.insert(0,c.original.clone()) ?? ()
+        }
+    }
+}
+
+priv fn Session.mark(mut s: Session) {
+    if s.back.len() >= 100 { let _ = s.back.try_remove(0) }
+    s.back.push(s.pos.clone())
+    s.forward.clear()
+}
+
+pub fn Session.load(mut s: Session, move at: Position, jump: bool) needs { PQ } fails { Problem } {
+    if at.table >= s.tables.len() { fail problem("No hay tablas") }
+    let t = s.tables[at.table]
+    let schema = if s.schemas.get_view(at.table) is .Some(meta) { meta.to_owned() } else { describe(s.db,t)? }
+    let rows = read_page(s.db,t,schema,at.view,at.scan)?
+    if rows.is_empty() && (!at.scan.anchor.is_empty() || at.scan.offset > 0 || at.scan.search != "") {
+        fail problem("No hay más filas")
+    }
+    if jump && s.schemas.contains(s.pos.table) { s.mark() }
+    if !s.schemas.contains(at.table) { s.schemas.insert(at.table,schema.clone()) }
+    s.schema = move schema
+    s.rows = move rows
+    s.pos = move at
+    s.pin()
+    s.pos.row = std.num.min(s.pos.row,last(s.rows.len()))
+    s.pos.col = std.num.min(s.pos.col,last(s.schema.columns.len()))
+}
+
+pub fn Session.travel(mut s: Session, back: bool) needs { PQ } fails { Problem } {
+    let stack = if back { s.back.len() } else { s.forward.len() }
+    if stack == 0 { fail problem("Sin más saltos") }
+    let dest = if back { s.back[stack-1].clone() } else { s.forward[stack-1].clone() }
+    let old = s.pos.clone()
+    s.load(move dest,false)?
+    if back {
+        let _ = s.back.try_remove(stack-1)
+        s.forward.push(move old)
+    } else {
+        let _ = s.forward.try_remove(stack-1)
+        s.back.push(move old)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PageMove { First, Last, Next, Previous }
+
+pub fn Session.page(mut s: Session, direction: PageMove) needs { PQ } fails { Problem } {
+    s.require_table()?
+    let backwards = direction == .Last || direction == .Previous
+    let edge = direction == .Last || direction == .First
+    let scan = Scan { backwards }
+    let keyed = s.schema.ctid || !s.schema.key.is_empty()
+    if !edge {
+        let start: u64 = 0
+        while start < s.rows.len() && s.rows[start].draft > 0 { start += 1 }
+        if start == s.rows.len() { fail problem("Sin filas") }
+        if keyed {
+            let at = if backwards { start } else { last(s.rows.len()) }
+            scan.anchor = s.rows[at].key.clone()
+        } else {
+            if backwards && s.pos.scan.offset == 0 { fail problem("Primera fila") }
+            if backwards { scan.limit = std.num.min(PAGE,s.pos.scan.offset) }
+            scan.offset = if backwards { s.pos.scan.offset - std.num.min(PAGE,s.pos.scan.offset) }
+                else { s.pos.scan.offset + s.rows.len() - start }
+            scan.backwards = false
+        }
+    } else if backwards && !keyed {
+        let table = s.tables[s.pos.table].relation()
+        let filter = s.pos.view.filter
+        let clause = if filter == "" { "" } else { " WHERE (\n$filter\n)" }
+        let r = read_query(s.db,Query { sql: "SELECT count(*) FROM $table$clause" },filter != "")?
+        defer PQ.clear(r)
+        if PQ.rows(r) != 1 || PQ.cols(r) != 1 { fail problem("Resultado inesperado") }
+        let n = std.num.parse_u64(cell(r,0,0)) ?? 0
+        scan.offset = n - std.num.min(n,PAGE)
+        scan.backwards = false
+    }
+    let row = if backwards { std.u64.MAX } else { 0 }
+    s.load(Position { table: s.pos.table, view: s.pos.view.clone(), col: s.pos.col, row, scan: move scan },edge)?
+}
+
+@derive(Copy, Eq)
+pub enum Seek { Start, Next, Previous }
+
+// Desktop search moves cell by cell. Agent search moves between matching rows.
+pub fn Session.find_cell(mut s: Session, text: str, backwards: bool) needs { PQ } fails { Problem } {
+    s.require_table()?
+    if text == "" { fail problem("Escribe un texto") }
+    let insensitive = text == std.text.lower(text)
+    let width = s.schema.columns.len()
+    let cursor = s.pos.row*width+s.pos.col
+    let length = s.rows.len()*width
+    while cursor < length {
+        if backwards && cursor == 0 { break }
+        cursor = if backwards { cursor-1 } else { cursor+1 }
+        if cursor >= length { break }
+        let row = cursor/width
+        let col = cursor%width
+        let .Some(value) = s.rows[row].cells[col] else { continue }
+        if value.contains(text) || (insensitive && std.text.lower(value).contains(text)) {
+            s.mark()
+            s.pos.row = row
+            s.pos.col = col
+            s.needle = text.clone()
+            return
+        }
+    }
+    if s.schema.key.is_empty() && !s.schema.ctid { fail problem("Sin más coincidencias en la página") }
+    s.search(text,if backwards { .Previous } else { .Next })?
+}
+
+pub fn Session.search(mut s: Session, text: str, direction: Seek) needs { PQ } fails { Problem } {
+    s.require_table()?
+    if text == "" { fail problem("Escribe un texto") }
+    let backwards = direction == .Previous
+    let scan = Scan { search: text.clone(), backwards, limit: 1 }
+    if direction != .Start && s.pos.row < s.rows.len() { scan.anchor = s.rows[s.pos.row].key.clone() }
+    let t = s.tables[s.pos.table]
+    if s.schema.key.is_empty() && !s.schema.ctid && direction != .Start {
+        if backwards && s.pos.scan.offset == 0 { fail problem("Sin coincidencias") }
+        scan.offset = shift(s.pos.scan.offset,if backwards { -1 } else { 1 },std.u64.MAX / 2)
+        scan.backwards = false
+    }
+    let rows = read_page(s.db,t,s.schema,s.pos.view,scan)?
+    let hit = rows[0]
+    let col: u64 = 0
+    for j in 0..hit.cells.len() {
+        let i = if backwards { last(hit.cells.len())-j } else { j }
+        if hit.cells[i] is .Some(value) {
+            if value.contains(text) || (text == std.text.lower(text) && std.text.lower(value).contains(text)) {
+                col = i
+                break
+            }
+        }
+    }
+    s.needle = text.clone()
+    s.mark()
+    s.rows = move rows
+    s.pos.scan = move scan
+    s.pos.col = col
+    s.pin()
+    s.pos.row = 0
+    while s.pos.row < s.rows.len() && s.rows[s.pos.row].draft > 0 { s.pos.row += 1 }
+}
+
+priv fn read_page(db: u64, t: Table, schema: Schema, v: View, scan: Scan) -> Vec<Row> needs { PQ } fails { Problem } {
+    let rows = fetch(db,t,schema,v,scan)?
+    if scan.search == "" && scan.locate == "" { return rows }
+    if rows.is_empty() { fail problem("Sin coincidencias") }
+    if rows[0].key.is_empty() { return rows }
+    let after = Scan { anchor: rows[0].key.clone(), limit: PAGE-1 }
+    let rest = fetch(db,t,schema,v,after)?
+    for row in move rest { rows.push(move row) }
+    rows
+}
+
+pub fn literal(value: str) -> str {
+    let escaped = value.replace("\\","\\\\").replace("'","''")
+    "E'$escaped'"
+}
+
+pub fn Session.follow(mut s: Session, index: u64) needs { PQ } fails { Problem } {
+    if index >= s.schema.links.len() || s.pos.row >= s.rows.len() { fail problem("Sin relación") }
+    let link = s.schema.links[index]
+    let parts: Vec<str> = []
+    for i in 0..link.columns.len() {
+        let col = s.schema.index(link.columns[i])?
+        let .Some(value) = s.full(s.pos.row,col)? else { fail problem("Clave nula") }
+        parts.push("${ident(link.target[i])}=${literal(value)}")
+    }
+    let filter = std.text.join(parts," AND ")
+    for i in 0..s.tables.len() {
+        if s.tables[i].oid == link.oid {
+            let column = link.target[0].clone()
+            let dest = Position { table: i }
+            if link.incoming { dest.view.filter = filter.clone() }
+            else { dest.scan = Scan { locate: filter.clone(), limit: 1 } }
+            s.load(move dest,true)?
+            s.pos.col = s.schema.index(column)?
+            while s.pos.row < s.rows.len() && s.rows[s.pos.row].draft > 0 { s.pos.row += 1 }
+            s.pos.row = std.num.min(s.pos.row,last(s.rows.len()))
+            return
+        }
+    }
+    fail problem("Tabla no visible")
+}

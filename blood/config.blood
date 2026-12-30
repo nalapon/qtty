@@ -1,0 +1,153 @@
+namespace qtty
+
+@derive(std.Json)
+pub struct Aws {
+    pub profile: str
+    pub r#region: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub host: str
+    pub database: str
+    pub user: str
+    pub env: str
+    pub port: Option<u64> = .None
+    pub sslmode: Option<str> = .None
+    pub options: Option<str> = .None
+    pub aws: Option<Aws> = .None
+}
+
+@derive(std.Json)
+pub struct Profiles { pub connections: Vec<Profile> = [] }
+
+@derive(std.Json)
+pub struct Settings { pub theme: str = "grafito" }
+
+pub fn directory() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("QTTY_CONFIG_DIR") is .Some(dir) { return dir }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? (std.sys.Env.var("APPDATA") ?? "$home/.config")
+    "$base/qtty"
+}
+
+pub fn profiles() -> Profiles needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let path = "${directory()}/connections.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return Profiles {} }
+    let data = std.sys.Fs.read_text(path) ?? ""
+    let p: Profiles = std.json.decode(data) catch { std.json.Bad { .. } => fail problem("Revisa $path") }
+    for c in p.connections {
+        if c.id == "" || c.name == "" || c.host == "" || c.database == "" || c.user == "" ||
+            (c.env != "prod" && c.env != "local" && c.env != "staging") {
+            fail problem("Perfil inválido en $path")
+        }
+    }
+    p
+}
+
+pub fn load_theme() -> str needs { std.sys.Env, std.sys.Fs } {
+    let data = std.sys.Fs.read_text("${directory()}/settings.json") ?? ""
+    let settings = std.json.decode<Settings>(data) ?? Settings {}
+    settings.theme
+}
+
+pub fn save_theme(name: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if name != "grafito" && name != "papel" && name != "tinta" { fail problem("Usa grafito, papel o tinta") }
+    let path = directory()
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text("$path/settings.json", std.json.encode(Settings { theme: name.clone() }))?
+    } catch { std.sys.IoError { .. } => fail problem("No se pudo guardar el tema") }
+}
+
+priv fn local(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.starts_with("/")
+}
+
+priv fn option(opts: u64, key: std.ffi.CStr) -> Option<str> needs { PQ } {
+    if PQ.option(opts, key) is .Some(s) { return .Some(s.to_str() ?? "") }
+    .None
+}
+
+pub fn is_url(s: str) -> bool { s.starts_with("postgres://") || s.starts_with("postgresql://") }
+
+priv fn parse_url(url: str) -> (Profile, str) needs { PQ, std.mem.Arena } fails { Problem } {
+    let opts = PQ.parse(cstr(url)?)
+    if opts == 0 { fail problem("URL de PostgreSQL inválida") }
+    defer PQ.free_options(opts)
+    let host = option(opts, c"host") ?? "localhost"
+    let database = option(opts, c"dbname") ?? "postgres"
+    let port = std.num.parse_u64(option(opts, c"port") ?? "5432") ?? 0
+    let profile = Profile {
+        id: "url:$host:$port/$database", name: "$host/$database", host: host.clone(), database: database.clone()
+        user: option(opts, c"user") ?? "postgres", port: .Some(port), sslmode: option(opts, c"sslmode")
+        env: if local(host) { "local" } else { "prod" }, options: option(opts, c"options")
+    }
+    (move profile, option(opts, c"password") ?? "")
+}
+
+priv fn token(p: Profile, aws: Aws) -> str needs { std.sys.Process } fails { Problem } {
+    let port = p.port ?? 5432
+    let args: Vec<str> = ["rds", "generate-db-auth-token", "--profile", aws.profile.clone(), "--hostname", p.host.clone(),
+        "--port", "$port", "--username", p.user.clone()]
+    if aws.r#region is .Some(area) {
+        args.push("--region")
+        args.push(area.clone())
+    }
+    let cmd = std.sys.Command { program: "aws", args: move args, cwd: ".", stdout: .Capture, stderr: .Null, timeout_ns: 30000000000 }
+    let out = std.sys.run_bytes(cmd, 65536) catch { std.sys.IoError { .. } => fail problem("No se pudo ejecutar AWS CLI") }
+    if out.status is .Code { code: 0 } {
+        let value = (std.text.from_utf8(out.stdout) ?? "").trim()
+        if value != "" && !out.truncated { return value }
+    }
+    fail problem("Comprueba la sesión con aws sso login --profile ${aws.profile}")
+}
+
+priv fn quoted(value: str) -> str {
+    let safe = value.replace("\\", "\\\\").replace("'", "\\'")
+    "'$safe'"
+}
+
+pub fn connect(target: str, list: Profiles, typed: str) -> (u64, Profile, bool) needs { PQ, std.sys.Process, std.sys.Env } fails { Problem } {
+    provide { std.mem.Arena } {
+        let saved = !is_url(target)
+        let (p, password) = if saved {
+            let found: Option<Profile> = .None
+            for entry in list.connections {
+                if entry.id == target || entry.name == target { found = .Some(entry.clone()) }
+            }
+            let .Some(profile) = found else { fail problem("Conexión desconocida") }
+            (move profile, "")
+        } else { parse_url(target)? }
+        let port = p.port ?? 5432
+        if port == 0 || port > 65535 { fail problem("Puerto inválido") }
+        let ssl = p.sslmode ?? (if local(p.host) { "disable" } else { "require" })
+        if ssl != "require" && ssl != "verify-full" && ssl != "disable" { fail problem("sslmode inválido") }
+        let options = p.options ?? ""
+        let extra = "$options -c default_transaction_read_only=on -c client_encoding=UTF8"
+        let info = "application_name=qtty connect_timeout=10 host=${quoted(p.host)} port=$port user=${quoted(p.user)} dbname=${quoted(p.database)} sslmode=$ssl options=${quoted(extra)}"
+        let keychain = saved && std.sys.Env.var("QTTY_NO_KEYCHAIN").is_none()
+        if p.aws is .Some(aws) {
+            password = token(p, aws)?
+        } else if typed != "" {
+            password = typed.clone()
+        } else if keychain {
+            if PQ.secret(cstr(p.id)?) is .Some(secret) {
+                password = secret.to_str() ?? ""
+                PQ.forget(secret)
+            }
+        }
+        if password != "" { info.push(" password=${quoted(password)}") }
+        let db = PQ.open(cstr(info)?)
+        if db == 0 { fail problem("Sin memoria para conectar") }
+        if PQ.status(db) != 0 {
+            let msg = PQ.error(db).to_str() ?? "Error de conexión"
+            PQ.finish(db)
+            fail problem(msg.trim())
+        }
+        let failed = keychain && typed != "" && p.aws.is_none() && PQ.remember(cstr(p.id)?,cstr(typed)?) != 0
+        (db, move p, failed)
+    }
+}

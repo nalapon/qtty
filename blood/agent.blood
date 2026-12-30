@@ -1,0 +1,184 @@
+namespace qtty
+
+pub const HELP: str = """
+    qtty [profile|postgres://…]             Desktop
+    qtty --tui [profile|postgres://…]       Interactive terminal, ? for shortcuts
+    qtty --headless [profile|postgres://…] JSON Lines on stdin/stdout
+    qtty [target] [--script events.json] [--tree screen.json] [--snap screen.png]
+    qtty --version
+
+    Send one JSON object per line. Each response has ok, pending, locked and data or error.
+    Use op with these fields. Row and relation indexes start at zero.
+      profiles | connect target | status | tables | open table | schema | rows [limit]
+      first | last | next | previous | reload | where text | sort column [desc]
+      search text | findNext | findPrevious | follow row link | back | forward
+      value row column | edit row column text | null row column | default row column
+      insert | delete row | undo | discard | unlock text | review | save | quit
+    Read schema.links for foreign keys. Use unlock with the database name on prod.
+    Values are PostgreSQL text or JSON null. The grid previews 1001 characters.
+    Use value for full editable cells. Review returns parameterized SQL and args.
+    After a conflict, review includes the server row in current (null if deleted).
+    A change invalidates review. EOF discards pending changes.
+    """
+
+@derive(std.Json)
+priv struct Request {
+    op: str
+    target: str = ""
+    table: str = ""
+    row: Option<u64> = .None
+    column: str = ""
+    text: Option<str> = .None
+    link: Option<u64> = .None
+    desc: bool = false
+    limit: u64 = PAGE
+}
+
+priv fn Request.index(r: Request, s: Session) -> u64 fails { Problem } {
+    let .Some(i) = r.row else { fail problem("Falta row") }
+    if i >= s.rows.len() { fail problem("Fila fuera de rango") }
+    i
+}
+
+priv fn Request.input(r: Request) -> str fails { Problem } {
+    let .Some(v) = r.text else { fail problem("Falta text") }
+    v.clone()
+}
+
+pub fn Session.unlock(mut s: Session, name: str) fails { Problem } {
+    if name == "" || name != s.database { fail problem("El nombre de la base no coincide") }
+    s.locked = false
+}
+
+priv fn page_json(s: Session, limit: u64) -> str {
+    let names: Vec<str> = []
+    for c in s.schema.columns { names.push(c.name.clone()) }
+    let body = "{\"table\":${std.json.encode(s.tables[s.pos.table].label())},\"columns\":${std.json.encode(names)},\"rows\":["
+    let count = std.num.min(limit,s.rows.len())
+    for i in 0..count {
+        if i > 0 { body.push(",") }
+        let row = s.rows[i]
+        if s.pending(row) is .Some(k) {
+            let cells = row.cells.clone()
+            for e in s.changes[k].edits { cells[e.col] = e.value.clone() }
+            body.push(std.json.encode(cells))
+        } else { body.push(std.json.encode(row.cells)) }
+    }
+    body.push("],\"loaded\":${s.rows.len()},\"cursor\":${s.pos.row}}")
+    body
+}
+
+priv fn request(mut s: Session, list: Profiles, r: Request) -> str needs { PQ, std.sys.Env, std.sys.Process } fails { Problem } {
+    match r.op {
+        "profiles" => return std.json.encode(list)
+        "connect" => s.open(r.target,list,"")?
+        "status" => ()
+        "quit" => {
+            if !s.changes.is_empty() { fail problem("Guarda o descarta los cambios") }
+            s.close()
+            return "null"
+        }
+        "tables" => return std.json.encode(s.tables)
+        "open" => s.load(Position { table: s.lookup(r.table)? },true)?
+        "unlock" => s.unlock(r.input()?)?
+        "review" => {
+            let queries = s.plan()?
+            let ordered: Vec<Query> = []
+            for i in s.order() { ordered.push(queries[i].clone()) }
+            s.reviewed = true
+            return std.json.encode(ordered)
+        }
+        "save" => {
+            let n = s.save()?
+            let refreshed = try s.refresh()
+            return "{\"saved\":$n,\"refreshed\":${refreshed.is_ok()}}"
+        }
+        "undo" => s.revert()?
+        "discard" => s.discard()
+        _ => {
+            s.require_table()?
+            match r.op {
+                "schema" => return std.json.encode(s.schema)
+                "rows" => ()
+                "first" => s.page(.First)?
+                "last" => s.page(.Last)?
+                "next" => s.page(.Next)?
+                "previous" => s.page(.Previous)?
+                "reload" => s.refresh()?
+                "back" => s.travel(true)?
+                "forward" => s.travel(false)?
+                "where" | "sort" => {
+                    let v = s.pos.view.clone()
+                    if r.op == "where" { v.filter = r.input()? } else {
+                        v.sort = r.column.clone()
+                        v.desc = r.desc
+                    }
+                    s.load(Position { table: s.pos.table, view: move v },true)?
+                }
+                "search" => s.search(r.input()?,.Start)?
+                "findNext" | "findPrevious" => s.search(s.needle.clone(),if r.op == "findPrevious" { .Previous } else { .Next })?
+                "follow" => {
+                    let .Some(link) = r.link else { fail problem("Falta link") }
+                    s.pos.row = r.index(s)?
+                    s.follow(link)?
+                }
+                "value" => return std.json.encode(s.full(r.index(s)?,s.schema.index(r.column)?)?)
+                "insert" => { s.add()?
+                    return "{\"row\":0}" }
+                "delete" => { s.delete(r.index(s)?)?
+                    return "null" }
+                "edit" | "null" | "default" => {
+                    let value: Option<str> = if r.op == "edit" { .Some(r.input()?) } else { .None }
+                    s.edit(r.index(s)?,s.schema.index(r.column)?,value,r.op == "default")?
+                    return "null"
+                }
+                _ => fail problem("Operación desconocida")
+            }
+            return page_json(s,r.limit)
+        }
+    }
+    "{\"database\":${std.json.encode(s.database)},\"tables\":${s.tables.len()}}"
+}
+
+priv fn reply(mut s: Session, list: Profiles, line: std.bytes.Bytes) -> bool needs { PQ, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let quit = false
+    let body = try {
+        let r = std.json.decode<Request>(line.to_str() ?? "") catch { std.json.Bad { .. } => fail problem("JSON inválido") }
+        let result = request(mut s,list,r)?
+        quit = r.op == "quit"
+        "\"ok\":true,\"data\":$result"
+    } catch { Problem { message } => "\"ok\":false,\"error\":${std.json.encode(message)}" }
+    std.sys.Stdio.write_out("{$body,\"pending\":${s.changes.len()},\"locked\":${s.locked}}\n")?
+    quit
+}
+
+pub fn agent(target: str) -> u8 needs { PQ, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let s = Session {}
+    defer s.close()
+    try {
+        let list = if is_url(target) { Profiles {} } else { profiles()? }
+        if target != "" { s.open(target,list,"")? }
+        let chunk = std.bytes.Bytes.new()
+        let line = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut chunk)? > 0 {
+            for b in chunk.view_of() {
+                if b == '\n' {
+                    if !line.is_empty() && reply(mut s,list,line)? { return 0 }
+                    line.clear()
+                } else {
+                    if line.len() >= 16777216 { fail problem("Petición superior a 16 MiB") }
+                    line.push_byte(b)
+                }
+            }
+            chunk.clear()
+        }
+        if !line.is_empty() { let _ = reply(mut s,list,line)? }
+        if s.changes.is_empty() { 0 } else { 1 }
+    } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+        std.sys.IoError { .. } => 1
+    }
+}

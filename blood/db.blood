@@ -1,0 +1,87 @@
+namespace qtty
+
+pub shareable extern service PQ {
+    fn open(info: std.ffi.CStr) -> u64 = "PQconnectdb"
+    fn status(db: u64) -> i32 = "PQstatus"
+    fn error(db: u64) -> std.ffi.CStr = "PQerrorMessage"
+    fn finish(db: u64) = "PQfinish"
+    fn parse(url: std.ffi.CStr) -> u64 = "qtty_url"
+    fn option(opts: u64, name: std.ffi.CStr) -> Option<std.ffi.CStr> = "qtty_option"
+    fn free_options(opts: u64) = "PQconninfoFree"
+    fn exec(db: u64, sql: std.ffi.CStr, params: [u8], count: i32) -> u64 = "qtty_exec"
+    fn result_status(res: u64) -> i32 = "PQresultStatus"
+    fn rows(res: u64) -> i32 = "PQntuples"
+    fn cols(res: u64) -> i32 = "PQnfields"
+    fn null_at(res: u64, row: i32, col: i32) -> i32 = "PQgetisnull"
+    fn value(res: u64, row: i32, col: i32) -> std.ffi.CStr = "PQgetvalue"
+    fn clear(res: u64) = "PQclear"
+    fn start(db: u64) = "qtty_read_start"
+    fn end_read() = "qtty_read_end"
+    fn cancel() = "qtty_cancel"
+    fn secret(id: std.ffi.CStr) -> Option<std.ffi.CStr> = "qtty_secret"
+    fn forget(data: std.ffi.CStr) = "qtty_forget"
+    fn remember(id: std.ffi.CStr, password: std.ffi.CStr) -> i32 = "qtty_remember"
+}
+
+pub struct Problem { pub message: str }
+pub fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+pub fn cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Problem } {
+    std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail problem("NUL no permitido") }
+}
+
+@derive(std.Json)
+pub struct Query {
+    pub sql: str = ""
+    pub args: Vec<str> = []
+    pub conflict: bool = false
+    pub current: Option<Vec<Option<str>>> = .None
+}
+
+pub fn Query.bind(mut q: Query, value: str) -> str {
+    q.args.push(value.clone())
+    "$$${q.args.len()}"
+}
+
+pub fn ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+pub fn run(db: u64, q: Query) -> u64 needs { PQ } fails { Problem } {
+    let params = std.bytes.Bytes.new()
+    for a in q.args {
+        if a.contains("\0") { fail problem("NUL no permitido") }
+        params.push_str(a)
+        params.push_byte(0)
+    }
+    let res = provide { std.mem.Arena } { PQ.exec(db, cstr(q.sql)?, params, q.args.len().to_i32()) }
+    if res != 0 {
+        let status = PQ.result_status(res)
+        if status == 1 || status == 2 { return res }
+        PQ.clear(res)
+    }
+    fail problem((PQ.error(db).to_str() ?? "PostgreSQL").trim())
+}
+
+pub fn execute(db: u64, sql: str) needs { PQ } fails { Problem } {
+    PQ.clear(run(db, Query { sql: sql.clone() })?)
+}
+
+// Filters can call functions such as set_config. Roll back their effects on the connection.
+pub fn read_query(db: u64, q: Query, isolated: bool) -> u64 needs { PQ } fails { Problem } {
+    PQ.start(db)
+    defer PQ.end_read()
+    if !isolated { return run(db,q)? }
+    execute(db,"BEGIN READ ONLY")?
+    defer { execute(db,"ROLLBACK") ?? () }
+    run(db,q)?
+}
+
+pub fn cell(res: u64, i: u64, j: u64) -> str needs { PQ } {
+    PQ.value(res, i.to_i32(), j.to_i32()).to_str() ?? "�"
+}
+
+pub fn nullable(res: u64, i: u64, j: u64) -> Option<str> needs { PQ } {
+    if PQ.null_at(res, i.to_i32(), j.to_i32()) != 0 { .None } else { .Some(cell(res, i, j)) }
+}

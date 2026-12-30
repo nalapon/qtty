@@ -1,0 +1,208 @@
+namespace qtty
+
+@derive(Copy)
+pub struct Palette {
+    bg: u32 = 0x0d0f12, panel: u32 = 0x13161b, line: u32 = 0x232830
+    text: u32 = 0xdce1e8, muted: u32 = 0x8c96a4, accent: u32 = 0x3dd6c4, selected: u32 = 0x15312f
+    danger: u32 = 0xf2555a, warn: u32 = 0xe3b341
+}
+
+pub fn palette(name: str) -> Palette {
+    match name {
+        "papel" => Palette { bg: 0xfbf9f4, panel: 0xf2efe7, line: 0xddd8cb, text: 0x1f1e1b,
+            muted: 0x6b675e, accent: 0x2f5bea, selected: 0xdde5fa, danger: 0xc8323c, warn: 0xb7791f }
+        "tinta" => Palette { bg: 0x0e1120, panel: 0x12162a, line: 0x262b47, text: 0xd6d9f0,
+            muted: 0x8a90b4, accent: 0xb69cff, selected: 0x292142 }
+        _ => Palette {}
+    }
+}
+
+priv fn bg(mut v: ui.View<Event>, color: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(ui.Color.from_rgb(color,1.0)), clip_children: true })
+}
+
+priv fn ink(mut v: ui.View<Event>, color: u32, size: f32 = 13.0, face: u8 = ui.FACE_MONO) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(ui.Color.from_rgb(color,1.0)), font: ui.Font.sized(size,face) })
+}
+
+priv fn fixed(n: f32) -> ui.Sizing { .Fixed { pt: n } }
+
+priv fn label(mut v: ui.View<Event>, text: str, color: u32, size: f32 = 13.0) {
+    let style = ink(mut v,color,size)
+    v.label_styled(text,style)
+}
+
+priv fn header(f: Screen, p: Palette, mut v: ui.View<Event>) {
+    let style = bg(mut v,p.panel)
+    v.row("top",ui.Box { h: fixed(44.0), align: .Center, gap: 20.0, pad: ui.Insets { left: 86.0, right: 16.0 }, style }) { mut v =>
+        let logo = ink(mut v,p.accent,19.0,ui.FACE_BOLD)
+        v.text("brand","qtty",logo)
+        let env = if f.env == "prod" { p.danger } else if f.env == "staging" { p.warn } else { p.accent }
+        label(mut v,f.env,env,12.0)
+        label(mut v,f.name,p.muted)
+        let title_style = ink(mut v,p.text,14.0,ui.FACE_SEMIBOLD)
+        v.text_box("current",f.table,.Fill,.Hug,title_style)
+        label(mut v,f.summary,p.muted,12.0)
+    }
+}
+
+priv fn sidebar(f: Screen, p: Palette, mut v: ui.View<Event>) {
+    let panel = bg(mut v,p.panel)
+    v.col("sidebar",ui.Box { w: fixed(228.0), h: .Fill, style: panel }) { mut v =>
+        v.row("title",ui.Box { h: fixed(49.0), align: .Center, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+            label(mut v,"TABLAS",if f.tables { p.accent } else { p.muted },12.0)
+        }
+        for i in 0..f.side.len() {
+            let at = i+f.side_start
+            let active = at == f.side_index
+            let style = bg(mut v,if active { p.selected } else { p.panel })
+            v.row_ix(i,ui.Box { h: fixed(25.0), align: .Center, style, pad: ui.Insets.xy(16.0,0.0) }) { mut v =>
+                label(mut v,f.side[i],if active { p.accent } else { p.text })
+            }
+            v.on_click(.Pick(at))
+        }
+    }
+}
+
+priv fn grid(f: Screen, p: Palette, mut v: ui.View<Event>) {
+    let base = bg(mut v,p.bg)
+    v.col("grid",ui.Box { h: .Fill, style: base }) { mut v =>
+        let panel = bg(mut v,p.panel)
+        v.row("heads",ui.Box { h: fixed(49.0), style: panel }) { mut v =>
+            v.rect("blank",ui.Box { w: fixed(52.0) })
+            for h in f.headers {
+                let col = h.index
+                let width = h.width
+                v.row_ix(col,ui.Box { w: fixed(width), h: .Fill, style: panel }) { mut v =>
+                    v.col("content",ui.Box { h: .Fill, justify: .Center, gap: 2.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+                        label(mut v,h.name,if col == f.col { p.accent } else { p.text })
+                        label(mut v,h.ty,p.muted,11.0)
+                    }
+                    let edge = bg(mut v,p.line)
+                    v.rect("edge",ui.Box { w: fixed(5.0), h: .Fill, style: edge })
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { clicks, .. } => if clicks > 1 { .Send(.Width { col, width: 0.0 }) } else { .Send(.Drag { col,active: true }) }
+                            .Up { .. } | .Cancel => .Send(.Drag { col,active: false })
+                            .Move => .Send(.Width { col, width: std.num.max(64.0,width+e.x-2.0) })
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+        for line in f.lines {
+            let row = line.index
+            let fill = if line.selected { p.selected } else { p.bg }
+            let style = bg(mut v,fill)
+            v.row_ix(row,ui.Box { h: fixed(25.0), align: .Center, style }) { mut v =>
+                let number = ink(mut v,if line.flag == "" { p.muted } else { p.warn },11.0)
+                v.text_box("num","  ${line.flag}${row+1}",fixed(52.0),.Hug,number)
+                for i in 0..f.headers.len() {
+                    let h = f.headers[i]
+                    let col = h.index
+                    let active = row == f.row && col == f.col && !f.tables
+                    let style = bg(mut v,if active { p.accent } else { fill })
+                    let mark = line.marks[i]
+                    let color = if active { p.bg } else if mark == "error" || line.flag == "−" { p.danger }
+                        else if line.flag == "!" { p.warn } else if mark == "edit" { p.accent }
+                        else if mark == "null" { p.muted } else { p.text }
+                    v.row_ix(col,ui.Box { w: fixed(h.width), h: .Fill, align: .Center, style, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+                        label(mut v,line.cells[i],color)
+                    }
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { clicks, .. } => .Send(.Cell { row,col,edit: clicks > 1 })
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn overlay(f: Screen, p: Palette, mut v: ui.View<Event>) {
+    let width = std.num.max(260.0,std.num.min(920.0,v.width()-64.0))
+    let count = std.num.min(14,(std.num.max(120.0,v.height()-240.0)/29.0).to_u64())
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0,0.46)) })
+    v.rect("dismiss",ui.Box { h: .Fill, style: shade })
+    v.on_click(.Key("escape"))
+    let card = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.panel,1.0)), border_w: 1.0,
+        border: .Some(ui.Color.from_rgb(p.line,1.0)), radius: 10.0, clip_children: true })
+    v.col("center",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("panel",ui.Box { w: fixed(width), style: card, pad: ui.Insets.all(20.0), gap: 5.0 }) { mut v =>
+            label(mut v,f.panel,p.accent,16.0)
+            if f.prompt != "" { label(mut v,f.prompt,p.text,15.0) }
+            for i in f.first..std.num.min(f.items.len(),f.first+count) {
+                let style = bg(mut v,if f.active == i { p.selected } else { p.panel })
+                v.row_ix(i,ui.Box { style, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(8.0,0.0) }) { mut v =>
+                    label(mut v,f.items[i],p.text)
+                }
+                if f.panel == "TABLA" || f.panel == "Referencias" || f.panel == "Conexiones" { v.on_click(.Pick(i)) }
+            }
+        }
+    }
+}
+
+priv fn bindings(mut v: ui.View<Event>) {
+    let m = ui.Mods {}
+    v.key(.Tab,m,.Key("tab"))
+    v.key(.Escape,m,.Key("escape"))
+    v.key(.Space,m,.Key(" "))
+    v.key(.Enter,m,.Key("enter"))
+    v.key(.Backspace,m,.Key("backspace"))
+    v.key(.Delete,m,.Key("delete"))
+    v.key(.Down,m,.Key("down"))
+    v.key(.Up,m,.Key("up"))
+    v.key(.Left,m,.Key("left"))
+    v.key(.Right,m,.Key("right"))
+    v.key(.Home,m,.Key("home"))
+    v.key(.End,m,.Key("end"))
+    for ch in "abcdefijknopu".chars() {
+        v.key(.Char { ch },ui.Mods { ctrl: true },.Key("ctrl-${std.text.from_scalar(ch)}"))
+    }
+    v.key(.Char { ch: 118 },ui.Mods { cmd: true },.Key("paste"))
+    v.key(.Char { ch: 118 },ui.Mods { ctrl: true },.Key("paste"))
+}
+
+pub struct WindowState {
+    pub frame: Screen = Screen {}
+    pub pending: u64 = 1
+    pub events: Vec<Event> = []
+}
+
+pub fn draw(_id: ui.app.Main, state: WindowState, mut v: ui.View<Event>) {
+    let f = state.frame
+    let p = palette(f.theme)
+    let base = bg(mut v,p.bg)
+    v.col("root",ui.Box { h: .Fill, style: base }) { mut v =>
+        header(f,p,mut v)
+        v.stack("body",ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.row("data",ui.Box { h: .Fill }) { mut v =>
+                if !f.side.is_empty() { sidebar(f,p,mut v) }
+                grid(f,p,mut v)
+            }
+            if f.panel != "" { overlay(f,p,mut v) }
+        }
+        let panel = bg(mut v,p.panel)
+        v.row("status",ui.Box { h: fixed(36.0), style: panel, align: .Center, gap: 16.0, pad: ui.Insets.xy(14.0,0.0) }) { mut v =>
+            label(mut v,f.mode,p.accent,12.0)
+            let prompt = ink(mut v,p.text,14.0)
+            v.text_box("input",f.prompt,.Fill,.Hug,prompt)
+            label(mut v,f.status,p.muted,12.0)
+        }
+    }
+    v.on_input { move e =>
+        match move e.kind {
+            .Text { text } => .Send(.Text(move text))
+            .Wheel { dx, dy, .. } => {
+                let rows: i64 = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+                let cols: i64 = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 }
+                .Send(.Wheel { rows,cols })
+            }
+            _ => .Pass
+        }
+    }
+    bindings(mut v)
+}

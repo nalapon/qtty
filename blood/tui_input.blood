@@ -1,0 +1,104 @@
+namespace qtty
+
+@derive(Copy)
+pub struct Pointer {
+    x: u64 = 0
+    y: u64 = 0
+    when: u64 = 0
+    drag: Option<u64> = .None
+    left: u64 = 0
+}
+
+priv fn key_event(code: u32, mods: u8) -> Option<Event> {
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_ESCAPE { return .Some(.Key("escape")) }
+    if code == terminal.KEY_TAB { return .Some(.Key("tab")) }
+    if code == terminal.KEY_ENTER { return .Some(.Key("enter")) }
+    if code == terminal.KEY_BACKSPACE { return .Some(.Key("backspace")) }
+    if code == terminal.KEY_DELETE { return .Some(.Key("delete")) }
+    if code == terminal.KEY_UP { return .Some(.Key("up")) }
+    if code == terminal.KEY_DOWN { return .Some(.Key("down")) }
+    if code == terminal.KEY_LEFT { return .Some(.Key(if alt { "ctrl-o" } else { "left" })) }
+    if code == terminal.KEY_RIGHT { return .Some(.Key(if alt { "ctrl-i" } else { "right" })) }
+    if code == terminal.KEY_HOME { return .Some(.Key("home")) }
+    if code == terminal.KEY_END { return .Some(.Key("end")) }
+    if code == terminal.KEY_PAGE_UP { return .Some(.Key("ctrl-b")) }
+    if code == terminal.KEY_PAGE_DOWN { return .Some(.Key("ctrl-f")) }
+    if code < 32 || code == 127 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) ||
+        (code >= 57344 && code <= 57454) { return .None }
+    let ch = std.text.from_scalar(code)
+    if ctrl { return .Some(.Key("ctrl-${std.text.lower(ch)}")) }
+    if alt || (mods & terminal.MOD_SUPER) != 0 { return .None }
+    .Some(.Text(move ch))
+}
+
+priv fn Pointer.mouse(mut m: Pointer, f: Screen, l: TermLayout, x: u64, y: u64, kind: u8, button: u8, now: u64) -> Option<Event> {
+    if kind == terminal.MOUSE_SCROLL_DOWN { return .Some(.Wheel { rows: 1,cols: 0 }) }
+    if kind == terminal.MOUSE_SCROLL_UP { return .Some(.Wheel { rows: -1,cols: 0 }) }
+    if kind == terminal.MOUSE_SCROLL_LEFT { return .Some(.Wheel { rows: 0,cols: -1 }) }
+    if kind == terminal.MOUSE_SCROLL_RIGHT { return .Some(.Wheel { rows: 0,cols: 1 }) }
+    if m.drag is .Some(col) {
+        if kind == terminal.MOUSE_DRAG {
+            let width = (x+1-std.num.min(m.left,x)).to_f32()*8.0
+            m.when = 0
+            return .Some(.Width { col,width })
+        }
+        if kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_LEAVE {
+            m.drag = .None
+            return .Some(.Drag { col,active: false })
+        }
+    }
+    if kind != terminal.MOUSE_PRESS || button != 0 || l.cols < 32 || l.rows < 8 { return .None }
+    let twice = m.when != 0 && x == m.x && y == m.y && now >= m.when && now-m.when < 400000000
+    m.x = x
+    m.y = y
+    m.when = if twice { 0 } else { now }
+    if f.panel != "" {
+        if x < l.panel_x || x >= l.panel_x+l.panel_width || y < l.panel_y || y >= l.panel_y+l.count+3 {
+            return .Some(.Key("escape"))
+        }
+        if y >= l.panel_y+2 && y < l.panel_y+2+l.count &&
+            (f.panel == "Conexiones" || f.panel == "TABLA" || f.panel == "Referencias") {
+            return .Some(.Pick(l.first+y-l.panel_y-2))
+        }
+        return .None
+    }
+    if y == 0 || y >= l.rows-2 { return .None }
+    if x < l.side && y >= 3 && y-3 < f.side.len() { return .Some(.Pick(f.side_start+y-3)) }
+    let left = l.side+6
+    for h in f.headers {
+        let edge = left+(h.width/8.0).to_u64()
+        if x >= left && x < edge {
+            if y <= 2 && x+1 == std.num.min(edge,l.cols) {
+                if twice { return .Some(.Width { col: h.index,width: 0.0 }) }
+                m.drag = .Some(h.index)
+                m.left = left
+                return .Some(.Drag { col: h.index,active: true })
+            }
+            if y >= 3 && y-3 < f.lines.len() {
+                return .Some(.Cell { row: f.lines[y-3].index,col: h.index,edit: twice })
+            }
+            return .None
+        }
+        left = edge
+    }
+    .None
+}
+
+pub fn decode_tui(mut pointer: Pointer, f: Screen, screen: terminal.Screen, event: terminal.Event, now: u64) -> Option<Event> {
+    match event {
+        .Key { code,mods,kind,.. } => if kind == terminal.KEY_RELEASE { .None } else { key_event(code,mods) }
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start+span.len.to_u64()
+            if end > screen.rx.len() { return .None }
+            .Some(.Paste(std.text.from_utf8_lossy(screen.rx.view_of()[start..end])))
+        }
+        .Mouse { kind,button,col,row,.. } => {
+            let l = layout(f,screen.cols.to_u64(),screen.rows.to_u64())
+            pointer.mouse(f,l,col.to_u64(),row.to_u64(),kind,button,now)
+        }
+        _ => .None
+    }
+}

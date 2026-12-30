@@ -5,5 +5,9 @@
 # Downloaded by scripts/db-up.sh
 docker/initdb/1*-pagila-*.sql
 /mutants.out*/
-# A local Rune checkout for development (README: Install).
+/legacy/rune/target/
+/legacy/rune/mutants.out*/
+/legacy/rune/.cargo/config.toml
 /.cargo/config.toml
+
+/.blood/

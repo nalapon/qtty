@@ -1,0 +1,74 @@
+namespace qtty
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, PQ } {
+        let target = ""
+        let headless = false
+        let tui = false
+        let tools = Tools {}
+        let flag = ""
+        for arg in std.os.args() {
+            if flag != "" {
+                match flag {
+                    "--tree" => tools.tree = arg.clone()
+                    "--snap" => tools.snap = arg.clone()
+                    _ => tools.script = arg.clone()
+                }
+                flag = ""
+                continue
+            }
+            match arg {
+                "--version" => {
+                    std.sys.Stdio.write_out("qtty 0.2.0\n") ?? ()
+                    return 0
+                }
+                "--help" | "-h" => {
+                    std.sys.Stdio.write_out("$HELP\n") ?? ()
+                    return 0
+                }
+                "--tree" | "--snap" | "--script" => flag = arg.clone()
+                "--headless" => headless = true
+                "--tui" => tui = true
+                _ => {
+                    if arg.starts_with("-") || target != "" {
+                        std.sys.Stdio.eprintln(HELP)
+                        return 2
+                    }
+                    target = arg.clone()
+                }
+            }
+        }
+        if flag != "" { std.sys.Stdio.eprintln("Falta la ruta para $flag")
+            return 2 }
+        let scripted = tools.script != "" || tools.snap != "" || tools.tree != ""
+        if (headless && tui) || (scripted && (headless || tui)) {
+            std.sys.Stdio.eprintln("Elige un modo: --tui, --headless o herramientas de escritorio")
+            return 2
+        }
+        if scripted {
+            return provide { ui.WindowHost } { tooling(target,tools) }
+        }
+        if headless { return agent(target) }
+        provide { std.sys.Env.Snapshot, std.tasks.PoolTasks, terminal.TermWakeSys } {
+            let input = std.sync.Channel.new<Event>(0)
+            let output = std.sync.Channel.new<(u64,Screen)>(2)
+            defer std.sync.Channel.release(move input)
+            defer std.sync.Channel.release(move output)
+            if tui {
+                return provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+                    run_tui(target,input,output)
+                }
+            }
+            scope {
+                let task = fork { worker(input,output,.None) }
+                let code = provide { ui.WindowHost } { window(target,input,output) }
+                PQ.cancel()
+                std.sync.Channel.close(input)
+                std.sync.Channel.close(output)
+                std.tasks.Task.join_ok(move task)
+                code
+            }
+        }
+
+    }
+}

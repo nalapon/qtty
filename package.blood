@@ -1,0 +1,21 @@
+Package {
+    name: "qtty"
+    version: "0.2.0"
+    toolchain: "0.0.28"
+    src: "blood"
+    entry: "qtty.main"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["qtty_*", "PQ*"]
+        common: Link { c_sources: ["native/pq.c"] }
+        linux: Link { libs: ["pq", "secret-1"] }
+        windows: Link { libs: ["libpq", "advapi32"] }
+        macos: Link { libs: ["pq"], frameworks: ["Security", "CoreFoundation"] }
+    }
+}

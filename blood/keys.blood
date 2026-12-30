@@ -1,0 +1,474 @@
+namespace qtty
+
+@derive(Copy,Eq)
+pub enum Mode { Normal, Edit, Find, Search, Command, Password, Unlock, Help, Sheet, References, Review, Visual }
+
+pub enum Event {
+    Start(str)
+    Key(str)
+    Text(str)
+    Paste(str)
+    Pick(u64)
+    Cell { row: u64, col: u64, edit: bool }
+    Width { col: u64, width: f32 }
+    Drag { col: u64, active: bool }
+    Size { w: f32, h: f32 }
+    TermSize { cols: u64, rows: u64 }
+    Wheel { rows: i64, cols: i64 }
+    Close
+    Tick
+}
+
+pub struct Desktop {
+    pub s: Session = Session {}
+    pub list: Profiles = Profiles {}
+    pub target: str = ""
+    pub theme: str = "grafito"
+    pub mode: Mode = .Normal
+    pub prefix: str = ""
+    pub input: str = ""
+    pub caret: u64 = 0
+    pub selected: u64 = 0
+    pub sidebar: bool = true
+    pub tables: bool = true
+    pub note: str = ""
+    pub copied: Option<str> = .None
+    pub quit: bool = false
+    pub height: u64 = 29
+    pub width: f32 = 1200.0
+    pub term_cols: u64 = 0
+    pub dragging: Option<u64> = .None
+    pub widths: Map<str,u64> = Map.new()
+    pub top: u64 = 0
+    pub left: u64 = 0
+}
+
+pub fn shift(pos: u64, delta: i64, size: u64) -> u64 {
+    std.num.clamp(pos.to_i64() + delta,0,last(size).to_i64()).to_u64()
+}
+
+pub fn Desktop.enter(mut d: Desktop, mode: Mode, text: str = "") {
+    d.mode = mode
+    d.input = text.clone()
+    d.caret = text.len()
+    d.selected = 0
+    d.prefix = ""
+}
+
+priv fn Desktop.login(mut d: Desktop, password: str) needs { PQ, std.sys.Env, std.sys.Process } fails { Problem } {
+    d.s.open(d.target,d.list,password) catch { Problem { message } => {
+        if message.contains("password") || message.contains("contraseña") { d.enter(.Password) }
+        fail problem(message)
+    } }
+    d.target = ""
+    if d.s.keychain_error { d.note = "Conectado. No se pudo guardar la contraseña en el llavero" }
+    d.widths = Map.new()
+    d.enter(.Normal)
+    d.tables = true
+    d.sidebar = true
+    if !d.s.tables.is_empty() { d.s.load(Position {},false)? }
+}
+
+priv fn Desktop.command(mut d: Desktop, line: str) needs { PQ, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let parts = std.text.split_once(line.trim()," ") ?? std.text.Pair { before: line.trim(), after: "" }
+    let arg = parts.after.trim()
+    match parts.before {
+        "q!" => d.quit = true
+        "q" | "quit" | "connections" => {
+            if !d.s.changes.is_empty() { fail problem("Cambios sin guardar: :w guarda, :e! descarta") }
+            if parts.before == "connections" {
+                d.s.close()
+                d.list = profiles()?
+                d.selected = 0
+                d.target = ""
+            } else { d.quit = true }
+        }
+        "w" => {
+            let _ = d.s.plan()?
+            d.s.reviewed = true
+            d.enter(.Review)
+        }
+        "e!" => { d.s.discard()
+            d.note = "Cambios descartados" }
+        "e" => d.s.page(.First)?
+        "unlock" => d.enter(.Unlock)
+        "theme" => { save_theme(arg)?
+            d.theme = arg.clone() }
+        "where" | "sort" => {
+            let v = d.s.pos.view.clone()
+            let col = d.s.pos.col
+            if parts.before == "where" { v.filter = arg.clone() }
+            else {
+                let lower = std.text.lower(arg)
+                v.desc = lower.ends_with(" desc")
+                let n = if v.desc { 5 } else if lower.ends_with(" asc") { 4 } else { 0 }
+                v.sort = arg[0..arg.len()-n].trim()
+                if v.sort != "" {
+                    if (try d.s.schema.index(v.sort)).is_err() {
+                        for c in d.s.schema.columns {
+                            if std.text.lower(c.name) == std.text.lower(v.sort) { v.sort = c.name.clone()
+                                break }
+                        }
+                    }
+                    col = d.s.schema.index(v.sort)?
+                }
+            }
+            d.s.load(Position { table: d.s.pos.table, col, view: move v },true)?
+            d.tables = false
+        }
+        _ => fail problem("Comando desconocido")
+    }
+}
+
+pub fn Desktop.typing(d: Desktop) -> bool {
+    match d.mode {
+        .Edit | .Find | .Search | .Command | .Password | .Unlock => true
+        _ => false
+    }
+}
+
+pub fn Desktop.matches(d: Desktop) -> Vec<u64> {
+    let needle = std.text.lower(d.input).replace(" ","")
+    let scores: Vec<(i64,u64)> = []
+    for i in 0..d.s.tables.len() {
+        let t = d.s.tables[i]
+        let label = std.text.lower(t.label())
+        let at: u64 = 0
+        let score: i64 = 0
+        let valid = for ch in needle.chars() {
+            let j = label.find_from(std.text.from_scalar(ch),at) ?? label.len()
+            if j == label.len() {
+                break false
+            }
+            if j == at { score += 2 }
+            if j == 0 || label.byte(j-1) == '.' || label.byte(j-1) == '_' { score += 3 }
+            at = j+std.text.from_scalar(ch).len()
+        } else { true }
+        if valid {
+            if std.text.lower(t.name) == needle { score += 1000 }
+            scores.push((label.len().to_i64()-score*100,i))
+        }
+    }
+    scores.sort()
+    let out: Vec<u64> = []
+    for i in 0..std.num.min(scores.len(),50) { out.push(scores[i].1) }
+    out
+}
+
+priv fn Desktop.submit(mut d: Desktop) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let mode = d.mode
+    let index = d.selected
+    let found = if mode == .Find { d.matches() } else { Vec.new<u64>() }
+    let input = std.mem.replace(mut d.input,"")
+    d.enter(.Normal)
+    match mode {
+        .Password => d.login(input)?
+        .Unlock => d.s.unlock(input)?
+        .Edit => d.s.edit(d.s.pos.row,d.s.pos.col,.Some(input.clone()),false)?
+        .Search => d.s.find_cell(input,false)?
+        .Command => d.command(input)?
+        .Find => {
+            if index >= found.len() { fail problem("Sin coincidencias") }
+            d.s.load(Position { table: found[index] },true)?
+            d.tables = false
+        }
+        .References => {
+            let n: u64 = 0
+            for i in 0..d.s.schema.links.len() {
+                if d.s.schema.links[i].incoming {
+                    if n == index { d.s.follow(i)?
+                        return }
+                    n += 1
+                }
+            }
+        }
+        .Review => {
+            let n = d.s.save()?
+            d.note = "Guardado: $n cambios"
+            d.s.refresh() catch { Problem { message } => d.note.push(". Error al actualizar: $message") }
+        }
+        _ => ()
+    }
+}
+
+priv fn Desktop.move_rows(mut d: Desktop, delta: i64) needs { PQ } fails { Problem } {
+    let dest = d.s.pos.row.to_i64() + delta
+    if dest < 0 || dest >= d.s.rows.len().to_i64() {
+        if d.mode == .Visual {
+            d.s.pos.row = shift(d.s.pos.row,delta,d.s.rows.len())
+            return
+        }
+        let beyond = if dest < 0 { dest+1 } else { dest-d.s.rows.len().to_i64() }
+        d.s.page(if delta < 0 { .Previous } else { .Next }) catch { Problem { message } => {
+            if message == "No hay más filas" || message == "Primera fila" {
+                d.s.pos.row = shift(d.s.pos.row,delta,d.s.rows.len())
+                return
+            }
+            fail problem(message)
+        } }
+        if delta > 0 {
+            while d.s.pos.row < d.s.rows.len() && d.s.rows[d.s.pos.row].draft > 0 { d.s.pos.row += 1 }
+        }
+        d.s.pos.row = shift(d.s.pos.row,beyond,d.s.rows.len())
+    } else { d.s.pos.row = dest.to_u64() }
+}
+
+priv fn Desktop.open_table(mut d: Desktop, i: u64) needs { PQ } fails { Problem } {
+    d.s.load(Position { table: i },true)?
+}
+
+priv fn Desktop.begin_edit(mut d: Desktop, clear: bool) needs { PQ } fails { Problem } {
+    d.s.writable()?
+    if d.s.pos.row >= d.s.rows.len() || d.s.pos.col >= d.s.schema.columns.len() { fail problem("Sin celda") }
+    let col = d.s.schema.columns[d.s.pos.col]
+    if col.generated { fail problem("Columna generada") }
+    if d.s.pending(d.s.rows[d.s.pos.row]) is .Some(i) {
+        if d.s.changes[i].deleted { fail problem("Fila marcada para borrar") }
+    }
+    let value = if clear { "" } else { d.s.full(d.s.pos.row,d.s.pos.col)? ?? "" }
+    d.enter(.Edit,value)
+}
+
+priv fn Desktop.type_text(mut d: Desktop, text: str) {
+    let at = d.caret
+    let input = d.input
+    let next = "${input[0..at]}$text${input[at..input.len()]}"
+    d.input = move next
+    d.caret += text.len()
+    d.selected = 0
+}
+
+priv fn Desktop.key(mut d: Desktop, key: str) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+    d.note = ""
+    if key == "ctrl-c" { d.command("q")?
+        return }
+    if key == "escape" {
+        if d.mode == .Edit { d.submit()? } else { d.enter(.Normal) }
+        return
+    }
+    if d.typing() {
+        match key {
+            "enter" => d.submit()?
+            "backspace" | "delete" => {
+                if key == "delete" && d.caret < d.input.len() {
+                    let k = d.caret+1
+                    while !d.input.is_char_boundary(k) { k += 1 }
+                    d.input = "${d.input[0..d.caret]}${d.input[k..d.input.len()]}"
+                } else if key == "backspace" && d.caret > 0 {
+                    let k = d.input.floor_char_boundary(d.caret-1)
+                    d.input = "${d.input[0..k]}${d.input[d.caret..d.input.len()]}"
+                    d.caret = k
+                }
+                d.selected = 0
+            }
+            "left" => { if d.caret > 0 { d.caret = d.input.floor_char_boundary(d.caret-1) } }
+            "right" => { if d.caret < d.input.len() { d.caret += 1
+                while !d.input.is_char_boundary(d.caret) { d.caret += 1 } } }
+            "home" | "ctrl-a" => d.caret = 0
+            "end" | "ctrl-e" => d.caret = d.input.len()
+            "ctrl-u" => { d.input = ""
+                d.caret = 0 }
+            "up" | "ctrl-p" | "ctrl-k" => d.selected = last(d.selected)
+            "down" | "ctrl-n" | "ctrl-j" => { if d.mode == .Find { d.selected = shift(d.selected,1,d.matches().len()) } }
+            _ => { if key.len() == 1 { d.type_text(key) } }
+        }
+        return
+    }
+    if d.s.db == 0 {
+        match key {
+            "j" | "down" => d.selected = shift(d.selected,1,d.list.connections.len())
+            "k" | "up" => d.selected = last(d.selected)
+            "enter" => {
+                if d.selected < d.list.connections.len() {
+                    d.target = d.list.connections[d.selected].id.clone()
+                    d.login("")?
+                }
+            }
+            "q" => d.quit = true
+            _ => ()
+        }
+        return
+    }
+    if d.mode == .Help || d.mode == .References || d.mode == .Review {
+        match key {
+            "q" | "?" => d.enter(.Normal)
+            "j" | "down" => d.selected += 1
+            "k" | "up" => d.selected = last(d.selected)
+            "enter" => d.submit()?
+            _ => ()
+        }
+        return
+    }
+    if d.mode == .Sheet {
+        match key {
+            "q" | "K" => d.enter(.Normal)
+            "j" | "down" => d.s.pos.col = shift(d.s.pos.col,1,d.s.schema.columns.len())
+            "k" | "up" => d.s.pos.col = last(d.s.pos.col)
+            "h" | "left" => d.move_rows(-1)?
+            "l" | "right" => d.move_rows(1)?
+            _ => ()
+        }
+        return
+    }
+    if d.mode == .Visual {
+        match key {
+            "V" => { d.enter(.Normal)
+                return }
+            "G" => { d.s.pos.row = last(d.s.rows.len())
+                return }
+            "g" => {
+                if d.prefix == "g" { d.s.pos.row = 0
+                    d.prefix = ""
+                    return }
+            }
+            "j" | "k" | "down" | "up" | "ctrl-f" | "ctrl-b" | "ctrl-d" | "ctrl-u" | "d" => ()
+            _ => return
+        }
+    }
+    if d.prefix != "" {
+        let cmd = "${d.prefix}$key"
+        d.prefix = ""
+        match cmd {
+            "  " => d.enter(.Find)
+            " e" => { d.sidebar = !d.sidebar
+                d.tables = false }
+            " n" | " d" => d.s.edit(d.s.pos.row,d.s.pos.col,.None,cmd == " d")?
+            " ?" => d.enter(.Help)
+            "gg" => d.s.page(.First)?
+            "gt" | "gT" => d.open_table(shift(d.s.pos.table,if cmd == "gt" { 1 } else { -1 },d.s.tables.len()))?
+            "gr" => {
+                let incoming: Vec<u64> = []
+                for i in 0..d.s.schema.links.len() {
+                    if d.s.schema.links[i].incoming { incoming.push(i) }
+                }
+                if incoming.is_empty() { fail problem("Ninguna tabla apunta a esta") }
+                if incoming.len() == 1 { d.s.follow(incoming[0])? }
+                else { d.enter(.References) }
+            }
+            "gd" => {
+                if d.s.pos.col >= d.s.schema.columns.len() { fail problem("Sin columna") }
+                for i in 0..d.s.schema.links.len() {
+                    let link = d.s.schema.links[i]
+                    if !link.incoming && link.columns.contains(d.s.schema.columns[d.s.pos.col].name) {
+                        d.s.follow(i)?
+                        return
+                    }
+                }
+                fail problem("Sin clave externa")
+            }
+            "dd" => d.s.delete(d.s.pos.row)?
+            _ => ()
+        }
+        return
+    }
+    if d.tables && d.mode != .Visual {
+        match key {
+            "j" | "down" => { d.open_table(shift(d.s.pos.table,1,d.s.tables.len()))?
+                return }
+            "k" | "up" => { d.open_table(last(d.s.pos.table))?
+                return }
+            "enter" | "right" | "l" => { d.tables = false
+                return }
+            _ => ()
+        }
+    }
+    match key {
+        "tab" => { d.tables = !d.tables
+            d.sidebar = true }
+        "j" | "down" => d.move_rows(1)?
+        "k" | "up" => d.move_rows(-1)?
+        "l" | "right" | "w" => d.s.pos.col = shift(d.s.pos.col,if key == "w" { 5 } else { 1 },d.s.schema.columns.len())
+        "h" | "left" | "b" => d.s.pos.col = shift(d.s.pos.col,if key == "b" { -5 } else { -1 },d.s.schema.columns.len())
+        "0" => d.s.pos.col = 0
+        "$$" => d.s.pos.col = last(d.s.schema.columns.len())
+        "G" => { d.s.page(.Last)?
+            d.note = "última fila" }
+        "ctrl-f" | "ctrl-d" => d.move_rows(if key == "ctrl-f" { d.height.to_i64() } else { d.height.to_i64()/2 })?
+        "ctrl-b" | "ctrl-u" => d.move_rows(if key == "ctrl-b" { -d.height.to_i64() } else { -d.height.to_i64()/2 })?
+        "ctrl-o" | "ctrl-i" => d.s.travel(key == "ctrl-o")?
+        "R" => d.s.refresh()?
+        "K" => d.enter(.Sheet)
+        "?" => d.enter(.Help)
+        "g" | " " => d.prefix = key.clone()
+        ":" => d.enter(.Command)
+        "/" => d.enter(.Search)
+        "n" | "N" => d.s.find_cell(d.s.needle.clone(),key == "N")?
+        "i" | "c" | "enter" => d.begin_edit(key == "c")?
+        "o" => { d.s.add()?
+            d.begin_edit(true)? }
+        "u" => d.s.revert()?
+        "V" => { d.enter(.Visual)
+            d.selected = d.s.pos.row }
+        "d" => {
+            if d.mode == .Visual {
+                let lo = std.num.min(d.selected,d.s.pos.row)
+                let hi = std.num.max(d.selected,d.s.pos.row)
+                d.enter(.Normal)
+                d.s.delete_range(lo,hi)?
+            } else { d.prefix = "d" }
+        }
+        "y" => { d.copied = d.s.full(d.s.pos.row,d.s.pos.col)?
+            d.note = "Copiado" }
+        _ => ()
+    }
+}
+
+pub fn Desktop.handle(mut d: Desktop, move ev: Event) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+    match move ev {
+        .Start(target) => {
+            d.theme = load_theme()
+            if !is_url(target) { d.list = profiles()? }
+            if target != "" { d.target = move target
+                d.login("")? }
+        }
+        .Key(k) => d.key(k)?
+        .Text(text) => { if d.typing() { d.type_text(text) } else { d.key(text)? } }
+        .Paste(text) => {
+            if d.typing() { d.type_text(text) }
+            else { d.note = "Para pegar, abre primero una celda o un campo de texto" }
+        }
+        .Close => d.command("q")?
+        .Cell { row,col,edit } => {
+            if d.mode != .Normal { d.key("escape")?
+                return }
+            if row < d.s.rows.len() && col < d.s.schema.columns.len() {
+                d.tables = false
+                d.s.pos.row = row
+                d.s.pos.col = col
+                if edit { d.begin_edit(false)? }
+            }
+        }
+        .Pick(i) => {
+            if d.s.db == 0 || d.mode == .Find || d.mode == .References {
+                d.selected = i
+                d.key("enter")?
+            } else if d.mode != .Normal { d.key("escape")? }
+            else { d.open_table(i)? }
+        }
+        .Drag { col,active } => d.dragging = if active { .Some(col) } else { .None }
+        .Width { col,width } => {
+            if width > 0.0 && d.dragging != .Some(col) { return }
+            let id = "${d.s.pos.table}:$col"
+            if width <= 0.0 { let _ = d.widths.remove(id) }
+            else { d.widths.insert(id,std.num.clamp(width,64.0,720.0).to_u64()) }
+        }
+        .Size { w,h } => { d.width = w
+            d.height = std.num.max(4.0,(h-134.0)/25.0).to_u64() }
+        .TermSize { cols,rows } => {
+            d.term_cols = std.num.max(32,cols)
+            d.width = d.term_cols.to_f32()*8.0
+            d.height = std.num.max(8,rows)-5
+        }
+        .Wheel { rows,cols } => {
+            if d.mode == .Normal && d.s.db != 0 {
+                d.prefix = ""
+                if rows != 0 {
+                    d.move_rows(rows)?
+                    d.top = shift(d.top,rows,d.s.rows.len())
+                }
+                d.s.pos.col = shift(d.s.pos.col,cols,d.s.schema.columns.len())
+            } else if rows != 0 { d.key(if rows > 0 { "down" } else { "up" })? }
+        }
+        .Tick => ()
+    }
+}

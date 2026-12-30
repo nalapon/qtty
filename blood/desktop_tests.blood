@@ -1,0 +1,129 @@
+namespace qtty
+
+priv const PAGILA: str = "postgres://postgres:qtty@127.0.0.1:54329/pagila"
+
+priv fn keys(mut d: Desktop, names: [str]) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+    for name in names { d.handle(.Key(name.clone()))? }
+}
+
+priv fn draw_test(state: WindowState, mut v: ui.View<Event>) { draw(ui.app.MAIN,state,mut v) }
+
+priv fn dispatch_test(mut state: WindowState, move ev: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    state.events.push(move ev)
+    cmds.focus(ui.key("root"))
+    cmds
+}
+
+test "desktop routes keys, pointer and wheel through the Blood scene" {
+    provide { std.sys.Host, PQ } {
+        let d = Desktop {}
+        defer d.s.close()
+        d.handle(.Start(PAGILA))?
+        let state = WindowState { frame: d.screen() }
+        assert state.frame.table == "public.actor"
+        assert state.frame.lines[0].cells.contains("PENELOPE")
+        d.handle(.Key("/"))?
+        d.handle(.Text("penelope"))?
+        d.handle(.Key("enter"))?
+        assert d.s.pos.row == 0 && d.s.pos.col == 1
+        d.handle(.Key("n"))?
+        assert d.s.pos.row > 0
+        d.handle(.Key("N"))?
+        assert d.s.pos.row == 0 && d.s.pos.col == 1
+        d.handle(.Key("0"))?
+        let scene = ui.Scene.open<Event>(1024,1440.0,900.0)
+        scene.prefer(.Instant)
+        let shell = ui.Window.headless(.Dark)
+        let _ = scene.step_with(state,mut shell,ui.OutlineText {},draw_test)
+        scene.input_with(mut state,.Key { key: .Tab },draw_test,dispatch_test)
+        scene.input_with(mut state,.Commit { text: "j" },draw_test,dispatch_test)
+        scene.input_with(mut state,.Wheel { x: 700.0,y: 400.0,dy: 25.0 },draw_test,dispatch_test)
+        for ev in move state.events { d.handle(move ev)? }
+        state.events = []
+        assert !d.tables && d.s.pos.row == 2
+        scene.input_with(mut state,.Down { x: 420.0,y: 105.0 },draw_test,dispatch_test)
+        scene.input_with(mut state,.Up { x: 420.0,y: 105.0 },draw_test,dispatch_test)
+        for ev in move state.events { d.handle(move ev)? }
+        state.events = []
+        assert d.s.pos.row == 0 && d.s.pos.col == 1
+        scene.input_with(mut state,.Down { x: 420.0,y: 105.0 },draw_test,dispatch_test)
+        for ev in move state.events { d.handle(move ev)? }
+        assert d.mode == .Edit && d.input == "PENELOPE"
+    }
+}
+
+test "table finder, key navigation, filters, jump history and row sheet" {
+    provide { std.sys.Host, PQ } {
+        let d = Desktop {}
+        defer d.s.close()
+        d.handle(.Start(PAGILA))?
+        d.handle(.Pick(d.s.lookup("address")?))?
+        assert d.screen().table == "public.address"
+        keys(mut d,["tab","G","K"])?
+        assert d.screen().items[0].contains("CLAVE")
+        keys(mut d,["escape"," ","e"])?
+        assert d.screen().side.is_empty()
+        keys(mut d,["tab","tab"," "," "])?
+        d.handle(.Text("rental"))?
+        keys(mut d,["enter","l","l","l","g","d"])?
+        assert d.screen().lines[0].cells.contains("CHARLOTTE")
+        assert d.s.pos.view.filter == "" && d.s.rows.len() > 1
+        keys(mut d,["j","k"])?
+        keys(mut d,["ctrl-o",":"])?
+        d.handle(.Text("where customer_id = 130"))?
+        d.handle(.Key("enter"))?
+        assert d.screen().table.contains("where customer_id = 130")
+        for row in d.s.rows { assert row.cells[3] == .Some("130") }
+        d.handle(.Pick(d.s.lookup("customer")?))?
+        keys(mut d,["g","r"])?
+        assert d.mode == .References
+    }
+}
+
+test "review, atomic save, undo and unsaved close in the desktop" {
+    provide { std.sys.Host, PQ } {
+        let d = Desktop {}
+        defer d.s.close()
+        d.s.open(PAGILA,Profiles {},"")?
+        let db = d.s.db
+        execute(db,"BEGIN READ WRITE")?
+        execute(db,"CREATE TEMP TABLE example (id integer primary key, name text not null)")?
+        execute(db,"INSERT INTO example SELECT g,'fila '||g FROM generate_series(1,5) g")?
+        execute(db,"COMMIT")?
+        let r = run(db,Query { sql: "SELECT 'pg_temp.example'::regclass::oid" })?
+        defer PQ.clear(r)
+        d.s.tables = [Table { oid: cell(r,0,0), schema: "pg_temp", name: "example", kind: "r", estimate: "5" }]
+        d.s.load(Position {},false)?
+        keys(mut d,["tab","l","c"])?
+        d.handle(.Text("editada"))?
+        keys(mut d,["enter","o","5","0","enter","l","c"])?
+        d.handle(.Text("nueva"))?
+        keys(mut d,["enter","j","j","j","d","d",":","w","enter"])?
+        assert d.mode == .Review
+        let f = d.screen()
+        let operations: Vec<str> = []
+        for line in f.items {
+            if line.starts_with("DELETE ") { operations.push("delete") }
+            if line.starts_with("UPDATE ") { operations.push("update") }
+            if line.starts_with("INSERT ") { operations.push("insert") }
+        }
+        assert std.text.join(operations,",") == "delete,update,insert"
+        d.handle(.Key("enter"))?
+        assert d.note.contains("Guardado: 3")
+        let names: Vec<str> = []
+        for row in d.s.rows { names.push(row.cells[1].clone() ?? "") }
+        let expected: Vec<str> = ["editada","fila 2","fila 4","fila 5","nueva"]
+        assert names == expected
+        keys(mut d,["d","d"])?
+        assert (try d.handle(.Close)).is_err()
+        assert (try d.handle(.Key("ctrl-c"))).is_err()
+        assert !d.quit
+        keys(mut d,["u","V","j","d"])?
+        assert d.s.changes.len() == 2
+        keys(mut d,["u"])?
+        assert d.s.changes.is_empty()
+        keys(mut d,["d","d"])?
+        keys(mut d,[":","e","!","enter","ctrl-c"])?
+        assert d.quit && d.s.changes.is_empty()
+    }
+}

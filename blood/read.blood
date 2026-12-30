@@ -1,0 +1,114 @@
+namespace qtty
+
+pub const PAGE: u64 = 200
+
+@derive(std.Json)
+pub struct View {
+    pub filter: str = ""
+    pub sort: str = ""
+    pub desc: bool = false
+}
+
+@derive(std.Json)
+pub struct Row {
+    pub key: Vec<Option<str>> = []
+    pub cells: Vec<Option<str>> = []
+    pub version: str = ""
+    pub draft: u64 = 0
+}
+
+pub struct Scan {
+    pub backwards: bool = false
+    pub anchor: Vec<Option<str>> = []
+    pub offset: u64 = 0
+    pub search: str = ""
+    pub locate: str = ""
+    pub limit: u64 = PAGE
+}
+
+pub fn key_names(s: Schema) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in s.key { names.push(ident(s.columns[i].name)) }
+    if s.ctid { names.push("ctid") }
+    names
+}
+
+priv fn beyond(mut q: Query, terms: Vec<str>, scan: Scan, asc: bool, nulls: bool) -> str fails { Problem } {
+    let op = if asc { ">" } else { "<" }
+    if terms.len() != scan.anchor.len() { fail problem("Cursor inválido") }
+    let lhs: Vec<str> = []
+    let rhs: Vec<str> = []
+    for i in 0..terms.len() {
+        if scan.anchor[i] is .Some(v) {
+            lhs.push(terms[i].clone())
+            rhs.push(q.bind(v))
+        }
+    }
+    let cmp = "(${std.text.join(lhs,",")}) $op (${std.text.join(rhs,",")})"
+    let first = terms[0]
+    if scan.anchor[0].is_none() {
+        if asc { return "($first IS NULL AND $cmp)" }
+        return "($first IS NOT NULL OR $cmp)"
+    }
+    // Adding IS NULL for a NOT NULL key turns the index bound into a filter.
+    if asc && nulls { return "($cmp OR $first IS NULL)" }
+    cmp
+}
+
+priv fn search_sql(mut q: Query, s: Schema, text: str) -> str {
+    let p = q.bind(text)
+    let parts: Vec<str> = []
+    let sensitive = text != std.text.lower(text)
+    for c in s.columns {
+        let col = ident(c.name)
+        parts.push(if sensitive { "strpos($col::text,$p)>0" } else { "strpos(lower($col::text),lower($p))>0" })
+    }
+    "(${std.text.join(parts," OR ")})"
+}
+
+pub fn fetch(db: u64, t: Table, s: Schema, v: View, scan: Scan) -> Vec<Row> needs { PQ } fails { Problem } {
+    let q = Query {}
+    let fields: Vec<str> = []
+    let terms = key_names(s)
+    let keyed = !terms.is_empty()
+    let nulls = false
+    if v.sort != "" {
+        let index = s.index(v.sort)?
+        nulls = s.columns[index].nullable
+        terms.insert(0, ident(v.sort)) ?? ()
+    }
+    let count = if keyed { terms.len() } else { 0 }
+    for i in 0..count { fields.push("${terms[i]}::text") }
+    if s.writable { fields.push("tableoid::text || ':' || xmin::text") }
+    for c in s.columns { fields.push("left(${ident(c.name)}::text,1001)") }
+    let sql = "SELECT ${std.text.join(fields,",")} FROM ${t.relation()}"
+    let clauses: Vec<str> = []
+    let asc = v.desc == scan.backwards
+    if v.filter != "" { clauses.push("(\n${v.filter}\n)") }
+    if scan.locate != "" { clauses.push("(${scan.locate})") }
+    if scan.search != "" { clauses.push(search_sql(mut q, s, scan.search)) }
+    if keyed && !scan.anchor.is_empty() { clauses.push(beyond(mut q, terms, scan, asc, nulls)?) }
+    if !clauses.is_empty() { sql.push(" WHERE ${std.text.join(clauses," AND ")}") }
+    if !terms.is_empty() {
+        for i in 0..terms.len() { terms[i] = "${t.relation()}.${terms[i]}" }
+        let dir = if asc { " ASC" } else { " DESC" }
+        sql.push(" ORDER BY ${std.text.join(terms,"$dir,")}$dir")
+    }
+    sql.push(" LIMIT ${scan.limit}")
+    if !keyed && scan.offset > 0 { sql.push(" OFFSET ${scan.offset}") }
+    q.sql = move sql
+    let r = read_query(db,q,v.filter != "")?
+    defer PQ.clear(r)
+    let start = if s.writable { count + 1 } else { count }
+    if PQ.cols(r).to_u64() != start + s.columns.len() { fail problem("Resultado inesperado") }
+    let rows: Vec<Row> = []
+    for i in 0..PQ.rows(r).to_u64() {
+        let row = Row {}
+        for j in 0..count { row.key.push(nullable(r,i,j)) }
+        if s.writable { row.version = cell(r,i,count) }
+        for j in 0..s.columns.len() { row.cells.push(nullable(r,i,start+j)) }
+        rows.push(move row)
+    }
+    if scan.backwards { rows.reverse() }
+    rows
+}

@@ -4,7 +4,7 @@
 # first time; the container loads it on its first start.
 #
 #   scripts/db-up.sh               download if needed, start, wait until healthy
-#   scripts/db-up.sh --files-only  only the download (CI runners without Docker load it with psql)
+#   scripts/db-up.sh --files-only  download the SQL files without starting Docker
 #   docker stop qtty-postgres-1    stop it; data stays in the qtty_pgdata volume
 set -euo pipefail
 

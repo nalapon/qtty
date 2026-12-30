@@ -1,0 +1,40 @@
+[package]
+name = "qtty"
+version = "0.2.0"
+edition = "2024"
+description = "A PostgreSQL client driven by Vim keys."
+license = "MIT"
+publish = false
+
+[dependencies]
+bytes = "1"
+indexmap = "2.14.2"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+native-tls = "0.2.18"
+percent-encoding = "2"
+postgres = "0.19"
+postgres-native-tls = "0.5.3"
+rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+url = "2.5.8"
+
+[features]
+# Headless snapshots and scripted input (`--snap`, `--tree`, `--script`) in release builds.
+tooling = ["rune/tooling"]
+
+[patch.crates-io]
+# The crates rune patches; an app that builds rune patches them too.
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

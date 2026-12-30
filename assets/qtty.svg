@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- qtty: a "q" and a Vim block cursor on Grafito's graphite, in the macOS icon grid. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1F242B"/>
+      <stop offset="1" stop-color="#0D0F12"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g clip-path="url(#tile)" stroke="#DCE1E8" stroke-opacity="0.05" stroke-width="4">
+    <line x1="100" y1="300" x2="924" y2="300"/>
+    <line x1="100" y1="640" x2="924" y2="640"/>
+    <line x1="100" y1="800" x2="924" y2="800"/>
+  </g>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="4"/>
+  <circle cx="432" cy="470" r="134" fill="none" stroke="#DCE1E8" stroke-width="72"/>
+  <path d="M530 300 H602 V764 a36 36 0 0 1 -72 0 Z" fill="#DCE1E8"/>
+  <rect x="664" y="300" width="112" height="340" rx="12" fill="#3DD6C4"/>
+</svg>

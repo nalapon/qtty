@@ -1,0 +1,276 @@
+namespace qtty
+
+priv const DEV_DB: str = "postgres://postgres:qtty@127.0.0.1:54329"
+
+priv fn dev(mut s: Session, database: str = "pagila") needs { PQ, std.sys.Env, std.sys.Process } fails { Problem } {
+    s.open("$DEV_DB/$database",Profiles {},"")?
+}
+
+priv fn scalar(db: u64, sql: str) -> str needs { PQ } fails { Problem } {
+    let r = run(db,Query { sql: sql.clone() })?
+    defer PQ.clear(r)
+    if PQ.rows(r) == 0 { fail problem("Sin filas") }
+    cell(r,0,0)
+}
+
+priv fn temporary(mut s: Session, name: str, kind: str = "r") needs { PQ } fails { Problem } {
+    let oid = scalar(s.db,"SELECT 'pg_temp.${ident(name)}'::regclass::oid")?
+    let index = s.tables.len()
+    s.tables.push(Table { oid: move oid, name: name.clone(), schema: "pg_temp", kind: kind.clone(), estimate: "0" })
+    s.load(Position { table: index },false)?
+}
+
+priv fn walk(mut s: Session, table: str, v: View, expected: str) needs { PQ } fails { Problem } {
+    let ix = s.lookup(table)?
+    let r = run(s.db,Query { sql: expected.clone() })?
+    defer PQ.clear(r)
+    let total = PQ.rows(r).to_u64()
+    for backwards in [false,true] {
+        s.load(Position { table: ix, view: v.clone(), scan: Scan { backwards } },false)?
+        let n: u64 = 0
+        loop {
+            let count = s.rows.len()
+            if count > PAGE || n+count > total { fail problem("Página duplicada") }
+            let start = if backwards { total-n-count } else { n }
+            for i in 0..count {
+                for j in 0..PQ.cols(r).to_u64() {
+                    if s.rows[i].cells[j] != nullable(r,start+i,j) { fail problem("Orden o valor distinto en $table, fila ${start+i}") }
+                }
+            }
+            n += count
+            if n == total { break }
+            if count == 0 { fail problem("Página vacía") }
+            s.page(if backwards { .Previous } else { .Next })?
+        }
+    }
+}
+
+test "catalog hides partitions and retains both directions of foreign keys" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        for t in s.tables { assert !t.name.starts_with("payment_p20") }
+        s.load(Position { table: s.lookup("rental")? },false)?
+        assert s.schema.key.len() == 1
+        assert s.schema.columns[s.schema.key[0]].name == "rental_id"
+        let outgoing: u64 = 0
+        let target: u64 = 0
+        for i in 0..s.schema.links.len() {
+            let link = s.schema.links[i]
+            if !link.incoming { outgoing += 1 }
+            if link.columns.contains("customer_id") { target = i }
+        }
+        assert outgoing == 3
+        s.follow(target)?
+        assert s.tables[s.pos.table].name == "customer"
+        assert s.rows[0].cells[2] == .Some("CHARLOTTE")
+        let incoming = false
+        for link in s.schema.links { if link.incoming && link.name.contains("rental") { incoming = true } }
+        assert incoming
+        s.load(Position { table: s.lookup("language")? },false)?
+        assert s.rows.len() < PAGE
+    }
+}
+
+test "partitioned composite keys keep every row in both directions" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        walk(mut s,"payment",View {},"SELECT payment_id FROM payment ORDER BY payment_date,payment_id")?
+        assert s.schema.key.len() == 2
+    }
+}
+
+test "nullable sort keys, ties and filtered descending pages agree with PostgreSQL" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        for desc in [false,true] {
+            let dir = if desc { "DESC" } else { "ASC" }
+            walk(mut s,"address",View { sort: "address2", desc },
+                "SELECT * FROM address ORDER BY address2 $dir,address_id $dir")?
+        }
+        walk(mut s,"rental",View { sort: "rental_date", desc: true, filter: "customer_id<50 -- comment" },
+            "SELECT rental_id FROM rental WHERE customer_id<50 ORDER BY rental_date DESC,rental_id DESC")?
+    }
+}
+
+test "nullable unique constraints do not identify rows, quoted identifiers and long values round trip" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        let name = "test \"odd\""
+        let t = ident(name)
+        execute(s.db,"BEGIN READ WRITE")?
+        execute(s.db,"CREATE TEMP TABLE $t (\"weird \"\"col\"\"\" text, alt text UNIQUE, code text UNIQUE NOT NULL, note text)")?
+        execute(s.db,"INSERT INTO $t SELECT 'v'''||g,g::text,lpad(g::text,5,'0'),CASE WHEN g=1 THEN repeat('x',5000) END FROM generate_series(450,1,-1) g")?
+        execute(s.db,"COMMIT")?
+        temporary(mut s,name)?
+        assert s.schema.key.len() == 1 && s.schema.key[0] == 2
+        assert s.rows[0].cells[0] == .Some("v'1")
+        assert (s.rows[0].cells[3].clone() ?? "").len() == 1001
+        assert s.rows[1].cells[3].is_none()
+        assert (s.full(0,3)? ?? "").len() == 5000
+        walk(mut s,name,View {},"SELECT \"weird \"\"col\"\"\",alt,code FROM $t ORDER BY code")?
+    }
+}
+
+test "ctid handles keyless tables and materialized views, plain views use offsets" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        execute(s.db,"BEGIN READ WRITE")?
+        execute(s.db,"CREATE TEMP TABLE heap AS SELECT generate_series(1,450) AS id")?
+        execute(s.db,"CREATE TEMP VIEW heap_view AS SELECT id FROM heap")?
+        execute(s.db,"COMMIT")?
+        temporary(mut s,"heap")?
+        assert s.schema.ctid && !s.schema.writable
+        walk(mut s,"heap",View {},"SELECT id FROM heap ORDER BY ctid")?
+        temporary(mut s,"heap_view","v")?
+        assert !s.schema.ctid && !s.schema.writable
+        s.page(.Next)?
+        assert s.rows[0].cells[0] == .Some("201")
+        s.page(.Previous)?
+        assert s.rows[0].cells[0] == .Some("1")
+        s.pos.view.filter = "set_config('application_name','filter',false) = 'filter'"
+        s.page(.Last)?
+        assert s.rows[199].cells[0] == .Some("450")
+        assert scalar(s.db,"SHOW application_name")? == "qtty"
+        let mat = describe(s.db,s.tables[s.lookup("rental_by_category")?])?
+        assert mat.ctid && !mat.writable
+        let view = s.tables[s.lookup("actor_info")?]
+        let meta = describe(s.db,view)?
+        let rows = fetch(s.db,view,meta,View { sort: "actor_id",desc: true },Scan { offset: 5,limit: 5 })?
+        assert rows.len() == 5 && rows[0].cells[0] == .Some("195")
+    }
+}
+
+test "text search uses smart case and moves in both directions" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        s.load(Position { table: s.lookup("actor")? },false)?
+        s.search("penelope",.Start)?
+        assert s.rows[0].cells[0] == .Some("1")
+        s.search("penelope",.Next)?
+        assert s.rows[0].cells[0] != .Some("1")
+        s.search("penelope",.Previous)?
+        assert s.rows[0].cells[0] == .Some("1")
+        assert (try s.search("pENELOPE",.Start)).is_err()
+    }
+}
+
+test "large catalog opens only requested schemas and reads wide tables" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s,"catalogo")?
+        assert s.tables.len() > 1000
+        let name = scalar(s.db,"SELECT nspname||'.'||relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind='r' ORDER BY relnatts DESC LIMIT 1")?
+        s.load(Position { table: s.lookup(name)? },false)?
+        assert s.schema.columns.len() > 120 && s.schemas.len() == 1
+        assert s.rows[0].cells.len() == s.schema.columns.len()
+    }
+}
+
+test "server read-only default, prod lock, validation and review gate" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        s.open("$DEV_DB/pagila?options=-c%20default_transaction_read_only%3Doff",Profiles {},"")?
+        assert scalar(s.db,"SHOW transaction_read_only")? == "on"
+        assert (try execute(s.db,"UPDATE actor SET first_name='x' WHERE false")).is_err()
+        s.load(Position { table: s.lookup("actor")? },false)?
+        s.locked = true
+        assert (try s.delete(0)).is_err()
+        assert (try s.unlock("other")).is_err()
+        s.unlock("pagila")?
+        assert (try s.edit(0,0,.Some("abc"),false)).is_err()
+        assert (try s.plan()).is_err()
+        s.revert()?
+        s.delete(0)?
+        assert (try s.save()).is_err()
+        assert (try s.open("$DEV_DB/pagila",Profiles {},"")).is_err()
+    }
+}
+
+test "conflict rolls back earlier writes and requires a fresh review" {
+    provide { std.sys.Host, PQ } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        execute(s.db,"BEGIN READ WRITE")?
+        execute(s.db,"CREATE TEMP TABLE edits (id int,code varchar(5),name text,PRIMARY KEY(id,code))")?
+        execute(s.db,"INSERT INTO edits VALUES (1,'a','one'),(2,'b','two'),(3,'c','three')")?
+        execute(s.db,"COMMIT")?
+        temporary(mut s,"edits")?
+        s.delete(0)?
+        s.edit(1,2,.Some("mine"),false)?
+        execute(s.db,"BEGIN READ WRITE")?
+        execute(s.db,"UPDATE edits SET name='other' WHERE id=2")?
+        execute(s.db,"COMMIT")?
+        s.reviewed = true
+        assert (try s.save()).is_err()
+        assert s.changes[1].conflict && !s.reviewed
+        assert scalar(s.db,"SELECT count(*) FROM edits")? == "3"
+        assert s.rows[1].cells[2] == .Some("other")
+        s.reviewed = true
+        assert s.save()? == 2
+        assert scalar(s.db,"SELECT name FROM edits WHERE id=2")? == "mine"
+        s.load(Position { table: s.pos.table },false)?
+        s.edit(0,1,.Some("too long"),false)?
+        s.reviewed = true
+        assert (try s.save()).is_err()
+        assert scalar(s.db,"SHOW transaction_read_only")? == "on"
+    }
+}
+
+test "bad password requests credentials, closed port does not" {
+    provide { std.sys.Host, PQ } {
+        let d = Desktop {}
+        defer d.s.close()
+        assert (try d.handle(.Start("postgres://postgres:wrong@127.0.0.1:54329/pagila"))).is_err()
+        assert d.mode == .Password
+        d.enter(.Normal)
+        assert (try d.handle(.Start("postgres://postgres:x@127.0.0.1:1/pagila"))).is_err()
+        assert d.mode == .Normal
+    }
+}
+
+test "cancel interrupts a slow filter and leaves the reader usable" {
+    provide { std.sys.Host, PQ, std.tasks.PoolTasks } {
+        let s = Session {}
+        defer s.close()
+        dev(mut s)?
+        let db = s.db
+        let t = s.tables[s.lookup("language")?]
+        let meta = describe(db,t)?
+        let observer = Session {}
+        defer observer.close()
+        dev(mut observer)?
+        let pid = scalar(db,"SELECT pg_backend_pid()")?
+        let sql = "SELECT count(*) FROM pg_stat_activity WHERE pid=$pid AND state='active' AND query LIKE '%pg_sleep%'"
+        scope {
+            let job = fork {
+                let v = View { filter: "(SELECT pg_sleep(3)) IS NOT NULL" }
+                let result = try fetch(db,t,meta,v,Scan {})
+                result.is_err()
+            }
+            let active = false
+            for _ in 0..100 {
+                if (scalar(observer.db,sql) ?? "") == "1" { active = true
+                    break }
+            }
+            PQ.cancel()
+            let interrupted = std.tasks.Task.join_ok(move job)
+            assert active && interrupted
+        }
+        assert scalar(db,"SHOW transaction_read_only")? == "on"
+    }
+}

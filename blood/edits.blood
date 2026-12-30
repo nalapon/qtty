@@ -1,0 +1,279 @@
+namespace qtty
+
+pub struct Edit {
+    pub col: u64
+    pub value: Option<str>
+    pub error: str = ""
+}
+
+pub struct Change {
+    pub table: u64
+    pub original: Row
+    pub deleted: bool = false
+    pub edits: Vec<Edit> = []
+    pub conflict: bool = false
+}
+
+pub struct Undo {
+    pub index: u64
+    pub before: Option<Change>
+    pub removed: bool
+    pub grouped: bool = false
+}
+
+pub fn Session.pending(s: Session, row: Row) -> Option<u64> {
+    for i in 0..s.changes.len() {
+        let c = s.changes[i]
+        if c.table != s.pos.table || c.original.draft != row.draft { continue }
+        if row.draft > 0 { return .Some(i) }
+        let same = true
+        for j in 0..s.schema.key.len() {
+            if row.key[last(row.key.len())-j] != c.original.key[last(c.original.key.len())-j] { same = false }
+        }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Session.writable(s: Session) fails { Problem } {
+    s.require_table()?
+    if s.locked { fail problem("Producción bloqueada. Usa :unlock") }
+    if !s.schema.writable { fail problem("Tabla de solo lectura") }
+}
+
+pub fn Session.repin(mut s: Session) {
+    while !s.rows.is_empty() && s.rows[0].draft > 0 { let _ = s.rows.try_remove(0) }
+    s.pin()
+    s.pos.row = std.num.min(s.pos.row,last(s.rows.len()))
+}
+
+priv fn Session.record(mut s: Session, index: u64, move change: Change, remove: bool) {
+    let before = s.changes.try_remove(index)
+    s.undo.push(Undo { index, before: move before, removed: remove })
+    if !remove { s.changes.insert(index,move change) ?? () }
+    s.reviewed = false
+}
+
+pub fn Session.revert(mut s: Session) fails { Problem } {
+    loop {
+        let u = s.undo.pop() catch { std.NotFound {} => fail problem("Sin cambios que deshacer") }
+        if !u.removed { let _ = s.changes.try_remove(u.index) }
+        if move u.before is .Some(old) { s.changes.insert(u.index,move old) ?? () }
+        if !u.grouped { break }
+    }
+    s.repin()
+    s.reviewed = false
+}
+
+pub fn Session.delete_range(mut s: Session, lo: u64, hi: u64) fails { Problem } {
+    s.writable()?
+    if hi >= s.rows.len() || lo > hi { fail problem("Selección fuera de rango") }
+    let start = s.undo.len()
+    for j in 0..=(hi-lo) {
+        let row = hi-j
+        if s.pending(s.rows[row]) is .Some(i) {
+            if s.changes[i].deleted { continue }
+        }
+        s.delete(row)?
+        let index = last(s.undo.len())
+        s.undo[index].grouped = index > start
+    }
+}
+
+pub fn Session.add(mut s: Session) fails { Problem } {
+    s.writable()?
+    s.serial += 1
+    let row = Row { draft: s.serial }
+    for _ in s.schema.columns { row.cells.push(.None) }
+    s.record(s.changes.len(),Change { table: s.pos.table, original: move row },false)
+    s.repin()
+    s.pos.row = 0
+    s.pos.col = 0
+    for i in 0..s.schema.columns.len() {
+        let c = s.schema.columns[i]
+        if !c.generated && !c.identity && c.default_expr.is_none() { s.pos.col = i
+            break }
+    }
+}
+
+pub fn Session.delete(mut s: Session, row: u64) fails { Problem } {
+    s.writable()?
+    if row >= s.rows.len() { fail problem("Sin fila") }
+    let index = s.pending(s.rows[row]) ?? s.changes.len()
+    let remove = s.rows[row].draft > 0 || (index < s.changes.len() && s.changes[index].deleted)
+    let change = Change { table: s.pos.table, original: s.rows[row].clone(), deleted: true }
+    s.record(index,move change,remove)
+    if remove { s.repin() }
+}
+
+pub fn Session.edit(mut s: Session, row: u64, col: u64, value: Option<str>, reset: bool) needs { PQ } fails { Problem } {
+    s.writable()?
+    if row >= s.rows.len() || col >= s.schema.columns.len() { fail problem("Celda fuera de rango") }
+    let original = s.rows[row]
+    let column = s.schema.columns[col]
+    if column.generated { fail problem("Columna generada") }
+    if reset && original.draft == 0 { fail problem("DEFAULT solo para filas nuevas") }
+    let index = s.pending(original) ?? s.changes.len()
+    let change = s.changes.get_cloned(index) ?? Change { table: s.pos.table, original: original.clone() }
+    if change.deleted { fail problem("Fila marcada para borrar") }
+    for j in 0..change.edits.len() {
+        if change.edits[j].col == col {
+            let _ = change.edits.try_remove(j)
+            break
+        }
+    }
+    let error = ""
+    // A long value matching its preview may still be a deliberate truncation.
+    let preview = if change.original.cells[col] is .Some(v) { v.len() >= 1001 } else { false }
+    if !reset && (original.draft != 0 || preview || change.original.cells[col] != value) {
+        if value is .Some(text) {
+            let check = Query { sql: "SELECT $$1::${column.ty}", args: [text.clone()] }
+            try { PQ.clear(run(s.db,check)?) } catch { Problem { message } => error = move message }
+        } else if !column.nullable { error = "La columna no admite NULL" }
+        change.edits.push(Edit { col, value: value.clone(), error: error.clone() })
+    }
+    let remove = change.edits.is_empty() && original.draft == 0
+    s.record(index,move change,remove)
+    if error != "" { fail problem(error) }
+}
+
+priv fn key_clause(mut q: Query, schema: Schema, row: Row) -> str {
+    let terms: Vec<str> = []
+    let base = row.key.len() - schema.key.len()
+    for i in 0..schema.key.len() {
+        let col = ident(schema.columns[schema.key[i]].name)
+        let p = q.bind(row.key[base+i] ?? "")
+        terms.push("$col=$p")
+    }
+    std.text.join(terms," AND ")
+}
+
+pub fn Session.full(s: Session, i: u64, j: u64) -> Option<str> needs { PQ } fails { Problem } {
+    if i >= s.rows.len() || j >= s.schema.columns.len() { fail problem("Sin celda") }
+    let row = s.rows[i]
+    if s.pending(row) is .Some(k) {
+        for edit in s.changes[k].edits { if edit.col == j { return edit.value.clone() } }
+    }
+    if row.cells[j] is .Some(value) {
+        if value.len() >= 1001 && s.schema.writable {
+            let q = Query {}
+            let cond = key_clause(mut q,s.schema,row)
+            q.sql = "SELECT ${ident(s.schema.columns[j].name)}::text FROM ${s.tables[s.pos.table].relation()} WHERE $cond"
+            let r = run(s.db,q)?
+            defer PQ.clear(r)
+            if PQ.rows(r) != 1 { fail problem("La fila ya no existe") }
+            return nullable(r,0,0)
+        }
+    }
+    row.cells[j].clone()
+}
+
+priv fn statement(t: Table, schema: Schema, c: Change) -> Query fails { Problem } {
+    let q = Query { conflict: c.conflict }
+    if c.conflict && c.original.version != "" { q.current = .Some(c.original.cells.clone()) }
+    let table = t.relation()
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    let assignments: Vec<str> = []
+    for e in c.edits {
+        if e.error != "" { fail problem(e.error) }
+        let name = ident(schema.columns[e.col].name)
+        let p = if e.value is .Some(value) { q.bind(value) } else { "NULL" }
+        assignments.push("$name=$p")
+        names.push(move name)
+        values.push(move p)
+    }
+    if c.original.draft > 0 {
+        q.sql = if names.is_empty() { "INSERT INTO $table DEFAULT VALUES" }
+            else { "INSERT INTO $table (${std.text.join(names,", ")}) VALUES (${std.text.join(values,", ")})" }
+    } else {
+        let condition = key_clause(mut q,schema,c.original)
+        let version = q.bind(c.original.version)
+        let op = if c.deleted { "DELETE FROM $table" } else { "UPDATE $table SET ${std.text.join(assignments,", ")}" }
+        q.sql = "$op WHERE $condition AND tableoid::text || ':' || xmin::text = $version"
+    }
+    q.sql.push(" RETURNING 1")
+    q
+}
+
+pub fn Session.plan(s: Session) -> Vec<Query> fails { Problem } {
+    s.writable_session()?
+    let queries: Vec<Query> = []
+    for c in s.changes {
+        let .Some(meta) = s.schemas.get_view(c.table) else { fail problem("Esquema no disponible") }
+        queries.push(statement(s.tables[c.table],meta,c)?)
+    }
+    queries
+}
+
+priv fn Session.writable_session(s: Session) fails { Problem } {
+    if s.locked || s.db == 0 { fail problem("Sesión bloqueada") }
+    if s.changes.is_empty() { fail problem("Sin cambios") }
+}
+
+priv fn rank(c: Change) -> u64 { if c.deleted { 0 } else if c.original.draft == 0 { 1 } else { 2 } }
+
+pub fn Session.order(s: Session) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for pass in 0..3 {
+        for i in 0..s.changes.len() { if rank(s.changes[i]) == pass { order.push(i) } }
+    }
+    order
+}
+
+priv fn Session.rebase(mut s: Session, i: u64) needs { PQ } fails { Problem } {
+    let change = s.changes[i]
+    let .Some(meta) = s.schemas.get_view(change.table) else { fail problem("Esquema no disponible") }
+    let q = Query {}
+    let cond = key_clause(mut q,meta,change.original)
+    let fields: Vec<str> = ["tableoid::text || ':' || xmin::text"]
+    for column in meta.columns { fields.push("left(${ident(column.name)}::text,1001)") }
+    q.sql = "SELECT ${std.text.join(fields,",")} FROM ${s.tables[change.table].relation()} WHERE $cond"
+    let r = run(s.db,q)?
+    defer PQ.clear(r)
+    s.changes[i].conflict = true
+    if PQ.rows(r) == 1 {
+        s.changes[i].original.version = cell(r,0,0)
+        for j in 0..meta.columns.len() { s.changes[i].original.cells[j] = nullable(r,0,j+1) }
+    } else { s.changes[i].original.version = "" }
+    s.refresh() ?? ()
+}
+
+// A deletion can remove the last page or a row we reached through a search.
+pub fn Session.refresh(mut s: Session) needs { PQ } fails { Problem } {
+    s.load(s.pos.clone(),false) catch { Problem { message } => {
+        if message != "No hay más filas" && message != "Sin coincidencias" { fail problem(message) }
+        s.load(Position { table: s.pos.table, view: s.pos.view.clone(), col: s.pos.col },false)?
+    } }
+}
+
+pub fn Session.discard(mut s: Session) {
+    s.changes.clear()
+    s.undo.clear()
+    s.reviewed = false
+    s.repin()
+}
+
+pub fn Session.save(mut s: Session) -> u64 needs { PQ } fails { Problem } {
+    if !s.reviewed { fail problem("Revisa el SQL antes de guardar") }
+    s.reviewed = false
+    let queries = s.plan()?
+    execute(s.db,"BEGIN READ WRITE")?
+    let active = true
+    errdefer { if active { execute(s.db,"ROLLBACK") ?? () } }
+    for i in s.order() {
+        let r = run(s.db,queries[i])?
+        let n = PQ.rows(r)
+        PQ.clear(r)
+        if n != 1 {
+            execute(s.db,"ROLLBACK")?
+            active = false
+            s.rebase(i)?
+            fail problem("Conflicto. Transacción revertida. Revisa los cambios de nuevo")
+        }
+    }
+    execute(s.db,"COMMIT")?
+    active = false
+    s.discard()
+    queries.len()
+}

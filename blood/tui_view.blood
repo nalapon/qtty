@@ -1,0 +1,153 @@
+namespace qtty
+
+// Column widths in the shared screen use the desktop's 8-point character unit.
+pub fn side_width(cols: u64) -> u64 { std.num.clamp(cols/4,13,28) }
+
+@derive(Copy)
+pub struct TermLayout {
+    cols: u64
+    rows: u64
+    side: u64 = 0
+    panel_x: u64 = 0
+    panel_y: u64 = 0
+    panel_width: u64 = 0
+    first: u64 = 0
+    count: u64 = 0
+}
+
+pub fn layout(f: Screen, cols: u64, rows: u64) -> TermLayout {
+    let l = TermLayout { cols,rows }
+    if cols < 32 || rows < 8 { return l }
+    if !f.side.is_empty() { l.side = side_width(cols) }
+    if f.panel != "" {
+        l.panel_width = std.num.min(cols-2,120)
+        l.panel_x = (cols-l.panel_width)/2
+        l.count = std.num.min(f.items.len(),rows-6)
+        l.first = std.num.min(f.items.len()-l.count,f.active-std.num.min(f.active,l.count/2))
+        l.panel_y = (rows-l.count-4)/2
+    }
+    l
+}
+
+priv fn style(fg: u32, bg: u32, bold: bool = false) -> terminal.Style {
+    terminal.style_full(terminal.hex_color(fg),terminal.hex_color(bg),
+        if bold { terminal.ATTR_BOLD } else { terminal.ATTR_NONE })
+}
+
+// Reverse video keeps focus visible when the terminal drops colours (NO_COLOR).
+priv fn focus(fg: u32, bg: u32) -> terminal.Style {
+    terminal.style_full(terminal.hex_color(bg),terminal.hex_color(fg),
+        terminal.attr_with(terminal.ATTR_BOLD,terminal.ATTR_REVERSE))
+}
+
+priv fn field(mut g: terminal.Grid, x: u64, y: u64, width: u64, s: str, pen: terminal.Style) {
+    if width == 0 || x >= g.cols || y >= g.rows { return }
+    terminal.clear_rect(mut g,terminal.rect(x,y,width,1),pen)
+    let _ = terminal.put_str_fit(mut g,x,y,width,terminal.sanitize(s),pen,.Right)
+}
+
+priv fn table_view(mut g: terminal.Grid, f: Screen, l: TermLayout, p: Palette) {
+    let dim = style(p.muted,p.panel)
+    if l.side > 0 {
+        terminal.clear_rect(mut g,terminal.rect(0,1,l.side,l.rows-3),dim)
+        field(mut g,0,1,l.side," TABLAS",style(if f.tables { p.accent } else { p.muted },p.panel,true))
+        for i in 0..std.num.min(f.side.len(),l.rows-5) {
+            let active = f.side_start+i == f.side_index
+            let pen = if active && f.tables { focus(p.bg,p.accent) }
+                else if active { style(p.accent,p.selected,true) } else { style(p.text,p.panel) }
+            field(mut g,0,3+i,l.side," ${f.side[i]}",pen)
+        }
+    }
+    terminal.clear_rect(mut g,terminal.rect(l.side,1,l.cols-l.side,2),dim)
+    field(mut g,l.side,1,6,"    #",dim)
+    let x = l.side+6
+    for h in f.headers {
+        if x >= l.cols { break }
+        let w = std.num.min((h.width/8.0).to_u64(),l.cols-x)
+        let pen = style(if h.index == f.col { p.accent } else { p.text },p.panel,true)
+        field(mut g,x,1,last(w)," ${h.name}",pen)
+        field(mut g,x,2,last(w)," ${h.ty}",dim)
+        terminal.vline(mut g,x+last(w),1,2,.Single,dim)
+        x += w
+    }
+    for i in 0..std.num.min(f.lines.len(),l.rows-5) {
+        let line = f.lines[i]
+        let y = i+3
+        let fill = if line.selected { p.selected } else { p.bg }
+        let number = "${line.flag}${line.index+1}"
+        let mark = if line.flag == "" { p.muted } else if line.flag == "−" { p.danger } else { p.warn }
+        let num_pen = if line.selected { focus(p.text,p.selected) } else { style(mark,fill) }
+        field(mut g,l.side,y,6," $number",num_pen)
+        x = l.side+6
+        for j in 0..f.headers.len() {
+            if x >= l.cols { break }
+            let h = f.headers[j]
+            let w = std.num.min((h.width/8.0).to_u64(),l.cols-x)
+            let active = !f.tables && line.index == f.row && h.index == f.col
+            let mark = line.marks[j]
+            let color = if mark == "error" || line.flag == "−" { p.danger }
+                else if line.flag == "!" { p.warn } else if mark == "edit" { p.accent }
+                else if mark == "null" { p.muted } else { p.text }
+            let pen = if active { focus(p.bg,if mark == "error" { p.danger } else { p.accent }) }
+                else { style(color,fill) }
+            field(mut g,x,y,w," ${line.cells[j]}",pen)
+            x += w
+        }
+    }
+}
+
+priv fn term_panel(mut g: terminal.Grid, f: Screen, l: TermLayout, p: Palette, pan: u64) {
+    let x = l.panel_x
+    let y = l.panel_y
+    let w = l.panel_width
+    let r = terminal.rect(x,y,w,l.count+3)
+    let pen = style(p.accent,p.panel,true)
+    terminal.clear_rect(mut g,r,pen)
+    terminal.draw_box(mut g,r,.Rounded,pen)
+    let label = if f.items.len() > l.count { "${f.panel}   ${f.active+1}/${f.items.len()}" } else { f.panel.clone() }
+    if pan > 0 { label.push("   ← $pan") }
+    field(mut g,x+2,y+1,w-4,label,pen)
+    for i in 0..l.count {
+        let j = l.first+i
+        let line = if j == f.active { focus(p.accent,p.selected) } else { style(p.text,p.panel) }
+        let item = f.items[j]
+        if pan == 0 { field(mut g,x+2,y+2+i,w-4,item,line) }
+        else {
+            let area = terminal.rect(x+2,y+2+i,w-4,1)
+            terminal.clear_rect(mut g,area,line)
+            terminal.push_clip(mut g,area)
+            let _ = terminal.put_str_signed(mut g,(x+2).to_i64()-pan.to_i64(),(y+2+i).to_i64(),terminal.sanitize(item),line)
+            terminal.pop_clip(mut g)
+        }
+    }
+}
+
+priv fn visible_prompt(prompt: str, width: u64, wm: ui.tokens.WidthMethod) -> str {
+    let caret = prompt.find("▏") ?? 0
+    let prefix = ui.tokens.fit_with(prompt[0..caret].clone(),width-2,.Left,wm)
+    "$prefix${prompt[caret..prompt.len()]}"
+}
+
+pub fn paint_tui(mut g: terminal.Grid, f: Screen, l: TermLayout, status: str, pan: u64) {
+    let p = palette(f.theme)
+    let cols = l.cols
+    let rows = l.rows
+    terminal.clear_rect(mut g,terminal.rect(0,0,cols,rows),style(p.text,p.bg))
+    if cols < 32 || rows < 8 {
+        field(mut g,0,0,cols,"qtty · mínimo 32 × 8",style(p.warn,p.bg))
+        return
+    }
+    let env = if f.env == "prod" { p.danger } else if f.env == "staging" { p.warn } else { p.accent }
+    field(mut g,0,0,7," qtty",style(p.bg,p.accent,true))
+    field(mut g,7,0,9," ${f.env}",style(env,p.panel,true))
+    let heading = if cols >= 90 { " ${f.table}   ${f.name}" } else { " ${f.table}" }
+    field(mut g,16,0,cols-16,heading,style(p.text,p.panel,true))
+    if f.panel == "" { table_view(mut g,f,l,p) }
+    else { term_panel(mut g,f,l,p,pan) }
+    let mode = std.num.min(ui.tokens.str_width_with(f.mode,g.width_method)+2,20)
+    field(mut g,0,rows-2,mode," ${f.mode}",style(p.bg,p.accent,true))
+    let info = if f.prompt == "" { f.summary.trim() } else { visible_prompt(f.prompt,cols-mode-1,g.width_method) }
+    field(mut g,mode,rows-2,cols-mode," $info",style(p.text,p.panel))
+    let note = if status == "" { f.status.clone() } else { status.clone() }
+    field(mut g,0,rows-1,cols," $note",style(if status == "" { p.text } else { p.warn },p.bg))
+}

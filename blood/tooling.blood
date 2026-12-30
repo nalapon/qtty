@@ -1,0 +1,102 @@
+namespace qtty
+
+pub struct Tools { pub script: str = "", pub tree: str = "", pub snap: str = "" }
+
+@derive(std.Json)
+priv struct Action {
+    @std.Json(rename: "type") kind: str
+    name: str = ""
+    text: str = ""
+    ctrl: bool = false
+    shift: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+}
+
+priv fn draw_frame(state: WindowState, mut v: ui.View<Event>) { draw(ui.app.MAIN,state,mut v) }
+
+priv fn replay(mut d: Desktop, script: str) needs { PQ, std.sys.Env, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let source = std.sys.Fs.read_text(script) ?? ""
+    let actions = std.json.decode<Vec<Action>>(source) catch { std.json.Bad { .. } => fail problem("Script inválido") }
+    let scene = ui.Scene.open<Event>(1024,1440.0,900.0)
+    let shell = ui.Window.headless(.Dark)
+    scene.prefer(.Instant)
+    for a in actions {
+        if d.quit { break }
+        match a.kind {
+            "key" => {
+                let key = if a.name.len() == 1 { a.name.clone() } else { std.text.lower(a.name) }
+                if key == "space" { key = " " }
+                if a.shift { key = std.text.upper(key) }
+                if a.ctrl { key = "ctrl-$key" }
+                d.handle(.Key(move key))?
+            }
+            "text" | "type" => { for ch in a.text.chars() { d.handle(.Text(std.text.from_scalar(ch)))? } }
+            "tap" | "wheel" => {
+                let state = WindowState { frame: d.screen() }
+                scene.invalidate()
+                let _ = scene.step_with(state,mut shell,ui.OutlineText {},draw_frame)
+                let events: Vec<ui.Input> = if a.kind == "tap" {
+                    [.Down { x: a.x,y: a.y },.Up { x: a.x,y: a.y }]
+                } else { [.Wheel { x: a.x,y: a.y,dx: a.dx,dy: a.dy }] }
+                for ev in events {
+                    scene.input_with(mut state,ev,draw_frame,{ mut state,move event,move cmds =>
+                        state.events.push(move event)
+                        cmds
+                    })
+                }
+                for e in move state.events { d.handle(move e)? }
+            }
+            "wait" => ()
+            _ => fail problem("Evento desconocido: ${a.kind}")
+        }
+    }
+}
+
+priv fn capture(state: WindowState, path: str) needs { ui.WindowHost, std.sys.Fs } fails { Problem } {
+    let win = ui.Window.open(1440.0,900.0,"qtty",.Dark,.Standard { start_hidden: true })
+    if !win.is_open() { fail problem("No se pudo abrir la superficie de dibujo") }
+    defer win.close()
+    let scene = ui.Scene.open<Event>(1024,1440.0,900.0)
+    scene.prefer(.Instant)
+    let frame = scene.step_with(state,mut win,ui.OutlineText { advance: 10.0 },draw_frame)
+    let _ = win.present_offscreen(mut scene,frame,false)
+    let size = win.pixel_size()
+    let n = size.byte_len()
+    if n == 0 { fail problem("Captura no disponible en esta superficie") }
+    let pixels = Vec.filled<u8>(n,0)
+    let got = {
+        let dst = pixels.items.slice_mut(0,n)
+        win.read_pixels(mut dst)
+    }
+    if got != n { fail problem("Captura incompleta") }
+    for i in 0..(n/4) {
+        let b = pixels[i*4]
+        pixels[i*4] = pixels[i*4+2]
+        pixels[i*4+2] = b
+    }
+    let png = image.png_encode(image.Image { w: size.w,h: size.h,pixels: move pixels }) ?? []
+    if png.is_empty() { fail problem("No se pudo codificar el PNG") }
+    std.sys.Fs.write(path,png) catch { std.sys.IoError { .. } => fail problem("No se pudo escribir $path") }
+}
+
+pub fn tooling(target: str, tools: Tools) -> u8 needs { PQ, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, ui.WindowHost } {
+    let d = Desktop { width: 1440.0, height: 30 }
+    defer d.s.close()
+    try {
+        d.handle(.Start(target.clone()))?
+        if tools.script != "" { replay(mut d,tools.script)? }
+        let state = WindowState { frame: d.screen() }
+        if tools.tree != "" { std.sys.write_text(tools.tree,std.json.encode(state.frame))? }
+        if tools.snap != "" { capture(state,tools.snap)? }
+        if !d.s.changes.is_empty() { return 1 }
+        0
+    } catch {
+        Problem { message } => { std.sys.Stdio.eprintln(message)
+            1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("No se pudo escribir el árbol")
+            1 }
+    }
+}

@@ -1,0 +1,124 @@
+namespace qtty
+
+@derive(std.Json)
+pub struct Table {
+    pub oid: str
+    pub schema: str
+    pub name: str
+    pub kind: str
+    pub estimate: str
+}
+
+pub fn Table.label(t: Table) -> str { "${t.schema}.${t.name}" }
+pub fn Table.relation(t: Table) -> str { "${ident(t.schema)}.${ident(t.name)}" }
+
+@derive(std.Json)
+pub struct Column {
+    pub name: str
+    pub ty: str
+    pub nullable: bool
+    pub default_expr: Option<str>
+    pub identity: bool
+    pub generated: bool
+}
+
+@derive(std.Json)
+pub struct Link {
+    pub incoming: bool
+    pub oid: str
+    pub name: str
+    pub columns: Vec<str> = []
+    pub target: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Schema {
+    pub columns: Vec<Column> = []
+    pub key: Vec<u64> = []
+    pub links: Vec<Link> = []
+    pub writable: bool = false
+    pub ctid: bool = false
+}
+
+pub fn Schema.index(s: Schema, name: str) -> u64 fails { Problem } {
+    for i in 0..s.columns.len() {
+        if s.columns[i].name == name { return i }
+    }
+    fail problem("Columna desconocida: $name")
+}
+
+pub fn catalog(db: u64) -> Vec<Table> needs { PQ } fails { Problem } {
+    let q = Query { sql: """
+        SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltuples::bigint
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('r','p','v','m','f') AND NOT c.relispartition
+          AND n.nspname <> 'information_schema' AND left(n.nspname,3) <> 'pg_'
+        ORDER BY n.nspname, c.relname
+        """ }
+    let r = run(db, q)?
+    defer PQ.clear(r)
+    let out: Vec<Table> = []
+    for i in 0..PQ.rows(r).to_u64() {
+        out.push(Table { oid: cell(r,i,0), schema: cell(r,i,1), name: cell(r,i,2), kind: cell(r,i,3), estimate: cell(r,i,4) })
+    }
+    out
+}
+
+// Fetch metadata only for opened relations. Preserve constraint order for composite keys.
+pub fn describe(db: u64, t: Table) -> Schema needs { PQ } fails { Problem } {
+    let q = Query { args: [t.oid.clone()], sql: """
+        WITH chosen AS (
+          SELECT conkey FROM pg_constraint k
+          WHERE k.conrelid = $$1 AND k.contype IN ('p','u')
+            AND NOT EXISTS (SELECT FROM pg_attribute a WHERE a.attrelid=k.conrelid
+                AND a.attnum=ANY(k.conkey) AND NOT a.attnotnull)
+          ORDER BY k.contype, k.conname LIMIT 1
+        )
+        SELECT a.attname, format_type(a.atttypid,a.atttypmod), NOT a.attnotnull,
+          pg_get_expr(d.adbin,d.adrelid), a.attidentity <> '', a.attgenerated <> '',
+          array_position((SELECT conkey FROM chosen),a.attnum)
+        FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+        WHERE a.attrelid=$$1 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum
+        """ }
+    let r = run(db, q)?
+    defer PQ.clear(r)
+    let s = Schema {}
+    let order: Map<u64,u64> = Map.new()
+    for i in 0..PQ.rows(r).to_u64() {
+        s.columns.push(Column {
+            name: cell(r,i,0), ty: cell(r,i,1), nullable: cell(r,i,2) == "t", default_expr: nullable(r,i,3)
+            identity: cell(r,i,4) == "t", generated: cell(r,i,5) == "t"
+        })
+        if nullable(r,i,6) is .Some(pos) { order.insert(std.num.parse_u64(pos) ?? 0, i) }
+    }
+    for i in 0..order.len() { s.key.push(order.get(i+1) ?? 0) }
+    s.writable = !s.key.is_empty() && (t.kind == "r" || t.kind == "p")
+    s.ctid = s.key.is_empty() && (t.kind == "r" || t.kind == "m")
+    let links = Query { args: [t.oid.clone()], sql: """
+        SELECT k.oid, side.incoming,
+          CASE WHEN side.incoming THEN k.conrelid ELSE k.confrelid END,
+          CASE WHEN side.incoming THEN b.attname ELSE a.attname END,
+          CASE WHEN side.incoming THEN a.attname ELSE b.attname END, k.conname
+        FROM pg_constraint k CROSS JOIN (VALUES(false),(true)) side(incoming)
+        CROSS JOIN LATERAL unnest(k.conkey,k.confkey) WITH ORDINALITY AS pair(src,dst,seq)
+        JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=pair.src
+        JOIN pg_attribute b ON b.attrelid=k.confrelid AND b.attnum=pair.dst
+        WHERE k.contype='f' AND k.conparentid=0
+          AND (CASE WHEN side.incoming THEN k.confrelid ELSE k.conrelid END)=$$1
+        ORDER BY side.incoming,k.oid,pair.seq
+        """ }
+    let f = run(db, links)?
+    defer PQ.clear(f)
+    let last = ""
+    for i in 0..PQ.rows(f).to_u64() {
+        let id = "${cell(f,i,0)}:${cell(f,i,1)}"
+        if last != id {
+            s.links.push(Link { incoming: cell(f,i,1) == "t", oid: cell(f,i,2), name: cell(f,i,5) })
+            last = move id
+        }
+        let j = s.links.len() - 1
+        s.links[j].columns.push(cell(f,i,3))
+        s.links[j].target.push(cell(f,i,4))
+    }
+    s
+}

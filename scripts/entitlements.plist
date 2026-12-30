@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Hardened runtime with no exceptions: qtty is native code, with no JIT and no libraries loaded at run time. -->
-<plist version="1.0">
-<dict/>
-</plist>

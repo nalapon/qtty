@@ -1,0 +1,227 @@
+namespace qtty
+
+@derive(std.Json)
+pub struct Header { pub index: u64, pub name: str, pub ty: str, pub width: f32 }
+@derive(std.Json)
+pub struct Line { pub index: u64, pub cells: Vec<str> = [], pub marks: Vec<str> = [], pub selected: bool = false, pub flag: str = "" }
+@derive(std.Json)
+pub struct Screen {
+    pub theme: str = "grafito"
+    pub name: str = ""
+    pub env: str = ""
+    pub table: str = ""
+    pub summary: str = ""
+    pub status: str = ""
+    pub mode: str = ""
+    pub prompt: str = ""
+    pub panel: str = ""
+    pub items: Vec<str> = []
+    pub active: u64 = 0
+    pub first: u64 = 0
+    pub side: Vec<str> = []
+    pub side_start: u64 = 0
+    pub side_index: u64 = 0
+    pub tables: bool = false
+    pub col: u64 = 0
+    pub row: u64 = 0
+    pub headers: Vec<Header> = []
+    pub lines: Vec<Line> = []
+    pub copied: Option<str> = .None
+    pub quit: bool = false
+}
+
+priv fn title(mode: Mode) -> str {
+    match mode {
+        .Normal => "NORMAL", .Visual => "VISUAL", .Edit => "EDITAR", .Find => "TABLA"
+        .Command => "COMANDO", .Search => "BUSCAR", .Unlock => "DESBLOQUEAR", .Password => "CONTRASEÑA"
+        .Review => "Revisar cambios", .Help => "Atajos", .Sheet => "Ficha de fila", .References => "Referencias"
+    }
+}
+
+priv fn Screen.review_line(mut f: Screen, line: str, width: f32) {
+    let columns = (std.num.clamp(width-140.0,160.0,838.0)/8.1).to_u64()
+    let start: u64 = 0
+    while start < line.len() {
+        let end = line.floor_char_boundary(std.num.min(start+columns,line.len()))
+        f.items.push(line[start..end].clone())
+        start = end
+    }
+}
+
+priv fn panel(d: Desktop, mut f: Screen) {
+    let s = d.s
+    f.active = d.selected
+    f.panel = title(d.mode)
+    match d.mode {
+        .Sheet => {
+            f.active = s.pos.col
+            for i in 0..s.schema.columns.len() {
+                let c = s.schema.columns[i]
+                let value = ""
+                if f.row < s.rows.len() {
+                    let row = s.rows[f.row]
+                    value = row.cells[i].clone() ?? (if row.draft != 0 { "DEFAULT" } else { "NULL" })
+                    if s.pending(row) is .Some(k) {
+                        for e in s.changes[k].edits { if e.col == i { value = e.value.clone() ?? "NULL" } }
+                    }
+                }
+                let mark = if s.schema.key.contains(i) { "CLAVE" } else { "" }
+                f.items.push("${c.name}    ${c.ty}  $mark    $value")
+            }
+            for rel in s.schema.links { f.items.push("↗  ${rel.name}   ${std.text.join(rel.columns,", ")}") }
+        }
+        .Find => { for i in d.matches() { f.items.push(s.tables[i].label()) } }
+        .References => {
+            for link in s.schema.links {
+                if !link.incoming { continue }
+                for t in s.tables {
+                    if t.oid == link.oid { f.items.push("${t.label()}    ${std.text.join(link.target,", ")}") }
+                }
+            }
+        }
+        .Review => {
+            let queries = s.plan() ?? []
+            for i in s.order() {
+                if i < queries.len() {
+                    let q = queries[i]
+                    if q.conflict {
+                        f.review_line("Conflicto · fila actual en PostgreSQL   ${std.json.encode(q.current)}",d.width)
+                    }
+                    f.review_line(q.sql,d.width)
+                    f.review_line(std.json.encode(q.args),d.width)
+                }
+            }
+            f.status = "Intro guarda en una transacción    Esc vuelve"
+        }
+        .Help => {
+            f.items = [
+                "h j k l    Mover   ·   w b    Cinco columnas   ·   0 $$    Extremos",
+                "gg G    Inicio y final   ·   Ctrl-d/u    Media página   ·   Ctrl-f/b    Página",
+                "Tab    Tablas o datos   ·   Espacio e    Barra lateral   ·   gt gT    Cambiar tabla",
+                "Espacio Espacio    Buscar tabla   ·   /    Buscar texto   ·   n N    Repetir",
+                ":where condición    Filtrar   ·   :sort columna [desc]    Ordenar",
+                "K    Ficha   ·   gd gr    Relaciones   ·   Ctrl-o/i    Atrás y adelante",
+                "i Intro    Editar   ·   c    Sustituir   ·   o    Añadir   ·   y    Copiar",
+                "dd    Borrar o restaurar   ·   V … d    Borrar selección   ·   u    Deshacer",
+                "Espacio n    NULL   ·   Espacio d    DEFAULT   ·   :w    Revisar y guardar",
+                "R    Recargar   ·   :e    Volver al principio   ·   :e!    Descartar",
+                ":unlock    Desbloquear producción   ·   :connections    Cambiar conexión",
+                ":theme grafito | tinta | papel    Tema   ·   :q    Salir   ·   :q!    Forzar salida"
+            ]
+            if d.term_cols > 0 {
+                f.items.push("Alt-← / Alt-→    Historial   ·   [ ]    Desplazar el texto del panel")
+            }
+        }
+        _ => {
+            if s.db == 0 {
+                f.panel = "Conexiones"
+                for p in d.list.connections { f.items.push("${p.name}     ${p.env}     ${p.user}@${p.host}/${p.database}") }
+                if f.items.is_empty() { f.items.push("Añade un perfil a connections.json o abre qtty con una URL de PostgreSQL") }
+            } else { f.panel = "" }
+        }
+    }
+    f.active = std.num.min(f.active,last(f.items.len()))
+    f.first = f.active - std.num.min(f.active,std.num.min(last(d.height)/3,6))
+    if f.panel != "" && f.items.is_empty() { f.items.push("Sin resultados") }
+}
+
+priv fn Desktop.col_width(d: Desktop, i: u64) -> f32 {
+    if d.widths.lookup("${d.s.pos.table}:$i") is .Some(w) { return w.to_f32() }
+    let col = d.s.schema.columns[i]
+    let base: u64 = if col.ty.starts_with("timestamp") { 34 } else if col.ty == "uuid" { 40 }
+        else if col.ty.contains("int") || col.ty == "boolean" { 11 } else { 21 }
+    (std.num.max(base,std.num.min(col.name.len()+6,38))*8).to_f32()
+}
+
+priv fn render_line(d: Desktop, f: Screen, index: u64) -> Line {
+    let row = d.s.rows[index]
+    let line = Line { index, selected: index == f.row || (d.mode == .Visual &&
+        index >= std.num.min(d.selected,f.row) && index <= std.num.max(d.selected,f.row)) }
+    let pending = d.s.pending(row)
+    if pending is .Some(k) {
+        let c = d.s.changes[k]
+        line.flag = if c.deleted { "−" } else if c.conflict { "!" } else if row.draft > 0 { "+" } else { "•" }
+    }
+    for h in f.headers {
+        let j = h.index
+        let value = row.cells[j].clone()
+        let mark = ""
+        if pending is .Some(k) {
+            for e in d.s.changes[k].edits {
+                if e.col == j {
+                    value = e.value.clone()
+                    mark = if e.error != "" { "error" } else { "edit" }
+                }
+            }
+        }
+        if value.is_none() && mark == "" { mark = "null" }
+        let text = value ?? (if mark == "null" && row.draft > 0 { "DEFAULT" } else { "NULL" })
+        let n = (h.width / 7.8).to_u64()
+        // The terminal clips by grapheme width, not UTF-8 byte count.
+        if d.term_cols == 0 && text.len() > n { text = "${text[0..text.floor_char_boundary(n-2)]}…" }
+        line.cells.push(text.replace("\n"," ").replace("\r"," "))
+        line.marks.push(move mark)
+    }
+    line
+}
+
+pub fn Desktop.screen(mut d: Desktop) -> Screen {
+    let s = d.s
+    let f = Screen { name: s.name.clone(), env: s.env.clone(), theme: d.theme.clone(), tables: d.tables,
+        mode: title(d.mode), row: s.pos.row, col: s.pos.col, quit: d.quit, copied: d.copied.clone() }
+    d.copied = .None
+    if d.typing() {
+        f.prompt = if d.mode == .Password { "••••••" }
+            else { "${d.input[0..d.caret]}▏${d.input[d.caret..d.input.len()]}" }
+        if d.mode == .Unlock { f.prompt = "Escribe ${s.database}   ${f.prompt}" }
+    } else { f.prompt = d.prefix.clone() }
+    f.status = d.note.clone()
+    panel(d,mut f)
+    if s.pos.table >= s.tables.len() { return f }
+    let t = s.tables[s.pos.table]
+    f.table = t.label()
+    let v = s.pos.view
+    if v.filter != "" { f.table.push("    where ${v.filter}") }
+    if v.sort != "" {
+        f.table.push("    sort ${v.sort}")
+        if v.desc { f.table.push(" desc") }
+    }
+    let access = if s.locked { "BLOQUEADA" } else if !s.schema.writable { "SOLO LECTURA" } else { "" }
+    f.summary = "$access    ${s.changes.len()} pendientes    ${s.tables.len()} tablas"
+    if f.status == "" {
+        f.status = "fila ${f.row+1}   ·   columna ${f.col+1}/${s.schema.columns.len()}      ?  atajos"
+    }
+    if d.term_cols > 0 && f.panel != "" { return f }
+    let show_side = d.sidebar && (d.term_cols == 0 || d.term_cols >= 68 || d.tables)
+    if show_side {
+        f.side_index = s.pos.table
+        f.side_start = s.pos.table - std.num.min(s.pos.table,d.height/2)
+        for i in f.side_start..std.num.min(s.tables.len(),f.side_start+d.height) {
+            let item = s.tables[i]
+            f.side.push(if item.schema == "public" { item.name.clone() } else { item.label() })
+        }
+    }
+    let available = if d.term_cols > 0 {
+        let side = if show_side { side_width(d.term_cols) } else { 0 }
+        (d.term_cols-side-6).to_f32()*8.0
+    } else { d.width - (if show_side { 282.0 } else { 54.0 }) }
+    d.left = std.num.min(d.left,f.col)
+    let w: f32 = 0.0
+    for i in d.left..std.num.min(s.schema.columns.len(),f.col+1) { w += d.col_width(i) }
+    while w > available && d.left < f.col { w -= d.col_width(d.left)
+        d.left += 1 }
+    w = 0.0
+    for i in d.left..s.schema.columns.len() {
+        if w >= available { break }
+        let c = s.schema.columns[i]
+        let width = d.col_width(i)
+        let mark = if s.schema.key.contains(i) { " ◆" } else { "" }
+        for link in s.schema.links { if !link.incoming && link.columns.contains(c.name) { mark = " ↗" } }
+        f.headers.push(Header { index: i, name: "${c.name}$mark", ty: c.ty.clone(), width })
+        w += width
+    }
+    d.top = std.num.min(d.top,f.row)
+    if f.row >= d.top+d.height { d.top = f.row+1-d.height }
+    for i in d.top..std.num.min(d.top+d.height,s.rows.len()) { f.lines.push(render_line(d,f,i)) }
+    f
+}
